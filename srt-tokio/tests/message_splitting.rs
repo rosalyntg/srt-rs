@@ -29,7 +29,7 @@ async fn message_splitting() -> Result<()> {
         sender.send((Instant::now(), long_message)).await?;
         sleep(Duration::from_secs(5)).await;
         sender.close().await?;
-        Ok(()) as Result<_>
+        Result::<()>::Ok(())
     });
 
     let data_vec = recvr.await.unwrap().collect::<Vec<_>>().await;
