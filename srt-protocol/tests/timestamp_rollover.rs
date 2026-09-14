@@ -48,6 +48,8 @@ fn timestamp_rollover() {
         statistics_interval: Duration::from_secs(1),
         peer_idle_timeout: Duration::from_secs(5),
         too_late_packet_drop: true,
+        nak_report: true,
+        peer_flags: SrtShakeFlags::SUPPORTED,
     };
 
     let s2 = ConnectionSettings {
@@ -70,6 +72,8 @@ fn timestamp_rollover() {
         statistics_interval: Duration::from_secs(1),
         peer_idle_timeout: Duration::from_secs(5),
         too_late_packet_drop: true,
+        nak_report: true,
+        peer_flags: SrtShakeFlags::SUPPORTED,
     };
 
     const PACKET_RATE: u32 = 10; // 10 packet/s

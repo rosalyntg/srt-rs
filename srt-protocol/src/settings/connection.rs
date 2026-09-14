@@ -10,6 +10,7 @@ use super::*;
 pub struct ConnInitSettings {
     pub local_sockid: SocketId,
     pub key_settings: Option<KeySettings>,
+    pub key_negotiation: options::KeyNegotiation,
     pub key_refresh: KeyMaterialRefreshSettings,
     pub send_latency: Duration,
     pub recv_latency: Duration,
@@ -17,6 +18,7 @@ pub struct ConnInitSettings {
     pub bandwidth: options::LiveBandwidthMode,
     pub statistics_interval: Duration,
     pub too_late_packet_drop: bool,
+    pub nak_report: bool,
     /// Receive buffer size in packets
     pub recv_buffer_size: options::PacketCount,
     /// Size of the send buffer, in packets
@@ -52,6 +54,7 @@ impl From<options::SocketOptions> for ConnInitSettings {
                     key_size: options.encryption.key_size,
                     passphrase,
                 }),
+            key_negotiation: options.encryption.key_negotiation,
             key_refresh: KeyMaterialRefreshSettings::new(
                 options.encryption.km_refresh.period.into(),
                 options.encryption.km_refresh.pre_announcement_period.into(),
@@ -69,6 +72,7 @@ impl From<options::SocketOptions> for ConnInitSettings {
             max_packet_size: options.sender.max_payload_size,
             max_flow_size: options.sender.flow_control_window_size,
             too_late_packet_drop: options.receiver.too_late_packet_drop,
+            nak_report: options.receiver.nak_report,
         }
     }
 }

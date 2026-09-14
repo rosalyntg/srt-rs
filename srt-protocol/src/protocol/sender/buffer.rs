@@ -200,13 +200,24 @@ impl SendBuffer {
     }
 
     fn send_next_lost_packet(&mut self, ts_now: TimeStamp) -> Option<DataPacket> {
-        let seq = self.pop_lost_list()?;
-        match self
-            .send_packet(ts_now, seq)
-        {
-            Some(packet) => Some(packet),
-            None => panic!("Packet in loss list was not in buffer! seq={} front_packet={:?} buffer.len={} back_packet={:?}", seq, self.front_packet(), self.buffer.len(), self.buffer.back().map(|b| b.packet.seq_number)),
+        while let Some(seq) = self.pop_lost_list() {
+            match self.send_packet(ts_now, seq) {
+                Some(packet) => return Some(packet),
+                // a loss-list entry can refer to a packet no longer in the
+                // buffer (e.g. acknowledged or dropped since the NAK was
+                // received); skip it rather than panicking
+                None => {
+                    log::warn!(
+                        "Packet in loss list was not in buffer, skipping; seq={} front_packet={:?} buffer.len={} back_packet={:?}",
+                        seq,
+                        self.front_packet(),
+                        self.buffer.len(),
+                        self.buffer.back().map(|b| b.packet.seq_number)
+                    );
+                }
+            }
         }
+        None
     }
 
     fn send_next_rto_packet(&mut self, ts_now: TimeStamp) -> Option<DataPacket> {
@@ -596,6 +607,8 @@ mod test {
             statistics_interval: Duration::from_secs(10),
             peer_idle_timeout: Duration::from_secs(5),
             too_late_packet_drop: true,
+            nak_report: true,
+            peer_flags: SrtShakeFlags::SUPPORTED,
         }
     }
 

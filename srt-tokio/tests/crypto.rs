@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use srt_protocol::options::KeyNegotiation;
 use srt_tokio::SrtSocket;
 
 use assert_matches::assert_matches;
@@ -116,6 +117,68 @@ async fn unencrypted_caller_encrypted_listener() {
         tokio::time::timeout(Duration::from_millis(100), listener_fut).await,
         Err(_)
     );
+}
+
+#[tokio::test]
+async fn allow_asymmetric_unencrypted_caller_encrypted_listener() {
+    // SRTO_ENFORCEDENCRYPTION=false on both sides: a keyless caller may
+    // connect to a keyed listener; no key material is exchanged, so data
+    // flows unencrypted
+    let listener = SrtSocket::builder()
+        .encryption(16, "password123")
+        .set(|o| o.encryption.key_negotiation = KeyNegotiation::AllowAsymmetric)
+        .listen_on(":3012");
+
+    let caller = SrtSocket::builder()
+        .set(|o| o.encryption.key_negotiation = KeyNegotiation::AllowAsymmetric)
+        .call("127.0.0.1:3012", None);
+
+    let t = spawn(async move {
+        let mut listener = listener.await.unwrap();
+        let (_, by) = listener.try_next().await.unwrap().unwrap();
+        assert_eq!(&by[..], b"Hello");
+        listener.close().await.unwrap();
+    });
+
+    let mut caller = caller.await.unwrap();
+    caller
+        .send((Instant::now(), Bytes::from("Hello")))
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(1)).await;
+    caller.close().await.unwrap();
+    t.await.unwrap();
+}
+
+#[tokio::test]
+async fn allow_asymmetric_encrypted_caller_unencrypted_listener() {
+    // SRTO_ENFORCEDENCRYPTION=false on both sides: a keyed caller may
+    // connect to a keyless listener; the listener's (unencrypted) data is
+    // received by the keyed caller
+    let listener = SrtSocket::builder()
+        .set(|o| o.encryption.key_negotiation = KeyNegotiation::AllowAsymmetric)
+        .listen_on(":3013");
+
+    let caller = SrtSocket::builder()
+        .encryption(16, "password123")
+        .set(|o| o.encryption.key_negotiation = KeyNegotiation::AllowAsymmetric)
+        .call("127.0.0.1:3013", None);
+
+    let t = spawn(async move {
+        let mut listener = listener.await.unwrap();
+        listener
+            .send((Instant::now(), Bytes::from("Hello")))
+            .await
+            .unwrap();
+        sleep(Duration::from_secs(1)).await;
+        listener.close().await.unwrap();
+    });
+
+    let mut caller = caller.await.unwrap();
+    let (_, by) = caller.try_next().await.unwrap().unwrap();
+    assert_eq!(&by[..], b"Hello");
+    caller.close().await.unwrap();
+    t.await.unwrap();
 }
 
 #[tokio::test]
