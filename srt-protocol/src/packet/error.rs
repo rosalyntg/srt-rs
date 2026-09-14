@@ -22,6 +22,7 @@ pub enum PacketParseError {
     ZeroAckSequenceNumber,
     BadFilter(String),
     BadLossList,
+    NullCharInString,
 }
 
 impl fmt::Display for PacketParseError {

@@ -294,6 +294,13 @@ fn le_bytes_to_string(le_bytes: &mut impl Buf) -> Result<String, PacketParseErro
         [a, b, c, d] => str_bytes.extend([a, b, c, d]),
     }
 
+    // these are C strings in the reference implementation: an embedded null
+    // cannot legitimately appear, and serialization pads with nulls, so a
+    // string containing one would not survive a serialization round trip
+    if str_bytes.contains(&0) {
+        return Err(PacketParseError::NullCharInString);
+    }
+
     String::from_utf8(str_bytes).map_err(|e| PacketParseError::StreamTypeNotUtf8(e.utf8_error()))
 }
 
@@ -725,6 +732,20 @@ mod tests {
         let deser = Packet::parse(&mut Cursor::new(buf), false).unwrap();
 
         assert_eq!(sid, deser);
+    }
+
+    #[test]
+    fn string_extension_with_embedded_null_rejected() {
+        // found by the parse fuzz target: null bytes are stripped as padding
+        // on parse but added back by serialization, breaking round-tripping;
+        // they cannot appear in these C strings, so they are rejected
+        let payload = [0x41, 0x41, 0x00, 0x41]; // one LE word containing a null
+        for ext_type in [5, 6, 7] {
+            assert!(matches!(
+                SrtControlPacket::parse(ext_type, &mut Cursor::new(&payload[..])),
+                Err(PacketParseError::NullCharInString)
+            ));
+        }
     }
 
     #[test]

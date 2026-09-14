@@ -629,8 +629,10 @@ impl ControlTypes {
                                         }
                                         match SrtControlPacket::parse(pack_type, &mut buffer) {
                                             //5 = sid:
+                                            // an empty stream id is equivalent to no
+                                            // stream id (and serializes as no extension)
                                             Ok(SrtControlPacket::StreamId(stream_id)) => {
-                                                sid = Some(stream_id)
+                                                sid = (!stream_id.is_empty()).then_some(stream_id)
                                             }
                                             // congestion (6), filter (7), and group (8)
                                             // extensions are not supported yet; ignore them
