@@ -38,7 +38,7 @@ macro_rules! modular_num_impls {
                 $x(from % $x::MAX)
             }
             pub fn new(from: $type) -> Result<$x, $crate::packet::modular_num::OutOfRangeError> {
-                if from > $x::MAX {
+                if from >= $x::MAX {
                     Err($crate::packet::modular_num::OutOfRangeError(stringify!($x)))
                 } else {
                     Ok($x(from))
@@ -171,6 +171,12 @@ mod tests {
             1_687_761_238
         );
         assert!(SeqNumber::new(1_687_761_239 | 1 << 31).is_err());
+        // MAX itself is out of range: the invariant is raw < MAX
+        assert!(SeqNumber::new(SeqNumber::MAX).is_err());
+        assert_eq!(
+            SeqNumber::new(SeqNumber::MAX - 1).unwrap().as_raw(),
+            SeqNumber::MAX - 1
+        );
     }
 
     #[test]

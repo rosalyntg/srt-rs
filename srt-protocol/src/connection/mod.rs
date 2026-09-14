@@ -363,9 +363,10 @@ impl DuplexConnection {
             // TODO: case UMSG_CGWARNING: // 100 - Delay Warning
             //            // One way packet delay is increasing, so decrease the sending rate
             //            ControlTypes::DelayWarning?
-            CongestionWarning => todo!(),
+            CongestionWarning => self.warn(now, "unimplemented: congestion warning", &()),
             // TODO: case UMSG_PEERERROR: // 1000 - An error has happened to the peer side
-            PeerError(_) => todo!(),
+            // only sent during file transfers, which are not yet supported
+            PeerError(code) => self.warn(now, "unimplemented: peer error", &code),
             // TODO: case UMSG_EXT: // 0x7FFF - reserved and user defined messages
             Srt(s) => self.handle_srt_control_packet(now, s),
         }
@@ -387,7 +388,9 @@ impl DuplexConnection {
             KeyRefreshResponse(keying_material) => {
                 self.sender().handle_key_refresh_response(keying_material)
             }
-            _ => unimplemented!("{:?}", pack),
+            // congestion, filter, and group extensions are not supported; ignore
+            // them rather than dropping the connection
+            _ => self.warn(now, "unsupported SRT control packet", &pack),
         }
     }
 
@@ -659,5 +662,42 @@ mod duplex_connection {
                 remote_addr()
             ))
         );
+    }
+
+    #[test]
+    fn unsupported_control_packets_are_ignored() {
+        // these packets are all valid SRT control packets that a conformant
+        // (e.g. libsrt 1.5.x) or hostile peer could send mid-connection; none
+        // of them are supported yet, but they must not panic or close the
+        // connection
+        let start = Instant::now();
+        let mut connection = DuplexConnection::new(new_connection(start));
+
+        let control_types = [
+            CongestionWarning,
+            PeerError(4000),
+            Srt(SrtControlPacket::StreamId("stream".into())),
+            Srt(SrtControlPacket::Congestion("file".into())),
+            Srt(SrtControlPacket::Filter(FilterSpec(
+                [("cols".to_string(), "10".to_string())].into(),
+            ))),
+            Srt(SrtControlPacket::Group {
+                ty: GroupType::Broadcast,
+                flags: GroupFlags::MSG_SYNC,
+                weight: 1,
+            }),
+            Srt(SrtControlPacket::Reject),
+        ];
+
+        for control_type in control_types {
+            let packet = Control(ControlPacket {
+                timestamp: TimeStamp::MIN,
+                dest_sockid: local_sockid(),
+                control_type,
+            });
+            let _ = connection.handle_input(start, Input::Packet(Ok((packet, remote_addr()))));
+        }
+
+        assert!(connection.is_open());
     }
 }

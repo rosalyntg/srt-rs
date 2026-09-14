@@ -76,6 +76,49 @@ async fn bad_password_listen() {
 }
 
 #[tokio::test]
+async fn encrypted_caller_unencrypted_listener() {
+    // formerly panicked the listener with unimplemented!("expected no secrets")
+    let listener = SrtSocket::builder().listen_on(":3010");
+
+    let caller = SrtSocket::builder()
+        .encryption(16, "password123")
+        .call("127.0.0.1:3010", None);
+
+    let listener_fut = spawn(async move {
+        listener.await.unwrap();
+    });
+
+    let res = caller.await;
+    assert_matches!(res, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+
+    assert_matches!(
+        tokio::time::timeout(Duration::from_millis(100), listener_fut).await,
+        Err(_)
+    );
+}
+
+#[tokio::test]
+async fn unencrypted_caller_encrypted_listener() {
+    let listener = SrtSocket::builder()
+        .encryption(16, "password123")
+        .listen_on(":3011");
+
+    let caller = SrtSocket::builder().call("127.0.0.1:3011", None);
+
+    let listener_fut = spawn(async move {
+        listener.await.unwrap();
+    });
+
+    let res = caller.await;
+    assert_matches!(res, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+
+    assert_matches!(
+        tokio::time::timeout(Duration::from_millis(100), listener_fut).await,
+        Err(_)
+    );
+}
+
+#[tokio::test]
 async fn bad_password_rendezvous() {
     let a = SrtSocket::builder()
         .local_port(5301)

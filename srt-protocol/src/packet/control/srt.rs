@@ -272,6 +272,10 @@ bitflags! {
 }
 
 fn le_bytes_to_string(le_bytes: &mut impl Buf) -> Result<String, PacketParseError> {
+    if le_bytes.remaining() == 0 {
+        return Ok(String::new());
+    }
+
     if le_bytes.remaining() % 4 != 0 {
         return Err(PacketParseError::NotEnoughData);
     }
@@ -365,6 +369,9 @@ impl SrtControlPacket {
                 )))
             }
             8 => {
+                if buf.remaining() < 4 {
+                    return Err(PacketParseError::NotEnoughData);
+                }
                 let ty = buf.get_u8().into();
                 let flags = GroupFlags::from_bits_truncate(buf.get_u8());
                 let weight = buf.get_u16_le();
@@ -431,7 +438,7 @@ impl SrtControlPacket {
             // 1 32-bit word packed with type, flags, and weight
             Group { .. } => 1,
             Filter(filter) => ((format!("{filter}").len() + 3) / 4) as u16, // TODO: not optimial performace, but probably okay
-            _ => unimplemented!("{:?}", self),
+            Reject => 0,
         }
     }
 }
@@ -718,6 +725,20 @@ mod tests {
         let deser = Packet::parse(&mut Cursor::new(buf), false).unwrap();
 
         assert_eq!(sid, deser);
+    }
+
+    #[test]
+    fn empty_and_truncated_extension_payloads() {
+        // a zero-size stream id extension is an empty stream id
+        assert_eq!(
+            SrtControlPacket::parse(5, &mut Cursor::new(&b""[..])).unwrap(),
+            SrtControlPacket::StreamId(String::new())
+        );
+        // a truncated group extension must error, not panic
+        assert!(matches!(
+            SrtControlPacket::parse(8, &mut Cursor::new(&b""[..])),
+            Err(PacketParseError::NotEnoughData)
+        ));
     }
 
     #[test]

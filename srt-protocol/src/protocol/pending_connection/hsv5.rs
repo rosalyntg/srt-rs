@@ -68,8 +68,13 @@ pub fn gen_access_control_response(
     let cipher = match (&settings.key_settings, &incoming.ext_km) {
         // ok, both sides have crypto
         (Some(key_settings), Some(SrtControlPacket::KeyRefreshRequest(km))) => {
-            if key_settings.key_size != incoming.key_size {
-                unimplemented!("Key size mismatch");
+            if incoming.key_size != KeySize::Unspecified
+                && key_settings.key_size != KeySize::Unspecified
+                && key_settings.key_size != incoming.key_size
+            {
+                return GenHsv5Result::Reject(ConnectionReject::Rejecting(
+                    CoreRejectReason::BadSecret.into(),
+                ));
             }
 
             let cipher = match CipherSettings::new(key_settings, &settings.key_refresh, km) {
@@ -85,13 +90,21 @@ pub fn gen_access_control_response(
         // ok, neither have crypto
         (None, None) => None,
         // bad cases
-        (Some(_), Some(_)) => unimplemented!("Expected kmreq"),
+        // the key material extension was not a key material request
+        (Some(_), Some(_)) => {
+            return GenHsv5Result::NotHandled(ConnectError::ExpectedKeyMaterialRequest)
+        }
         (Some(_), None) => {
             return GenHsv5Result::Reject(ConnectionReject::Rejecting(
                 CoreRejectReason::Unsecure.into(),
             ))
         }
-        (None, Some(_)) => unimplemented!("expected no secrets"),
+        // the peer requires encryption, but we have no passphrase
+        (None, Some(_)) => {
+            return GenHsv5Result::Reject(ConnectionReject::Rejecting(
+                CoreRejectReason::Unsecure.into(),
+            ))
+        }
     };
 
     let outgoing_ext_km = cipher
@@ -220,7 +233,20 @@ impl StartedInitiator {
             None => return Err(ConnectError::ExpectedExtFlags),
         };
 
-        // todo: validate km!
+        // validate the key material response: the responder echoes the keying
+        // material it accepted, which must match what we sent in the request
+        match (&self.cipher, &incoming.ext_km) {
+            (Some(cipher), Some(SrtControlPacket::KeyRefreshResponse(km))) => {
+                if cipher.wrap_keying_material().as_ref() != Some(km) {
+                    return Err(ConnectError::KeyMaterialMismatch);
+                }
+            }
+            (None, None) => {}
+            (Some(_), Some(_)) | (Some(_), None) => {
+                return Err(ConnectError::ExpectedKeyMaterialResponse)
+            }
+            (None, Some(_)) => return Err(ConnectError::UnexpectedKeyMaterial),
+        }
 
         // validate response
         Ok(ConnectionSettings {
@@ -243,5 +269,215 @@ impl StartedInitiator {
             peer_idle_timeout: self.settings.peer_idle_timeout,
             too_late_packet_drop: self.settings.too_late_packet_drop,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn test_key_settings(key_size: KeySize) -> KeySettings {
+        KeySettings {
+            key_size,
+            passphrase: "a_strong_password".to_string().try_into().unwrap(),
+        }
+    }
+
+    fn kmreq(key_settings: &KeySettings) -> SrtControlPacket {
+        let key_refresh = ConnInitSettings::default().key_refresh;
+        SrtControlPacket::KeyRefreshRequest(
+            CipherSettings::new_random(key_settings, &key_refresh)
+                .wrap_keying_material()
+                .unwrap(),
+        )
+    }
+
+    fn conclusion(incoming: HsV5Info) -> HandshakeControlInfo {
+        HandshakeControlInfo {
+            init_seq_num: SeqNumber::new_truncate(0),
+            max_packet_size: PacketSize(1500),
+            max_flow_size: PacketCount(8192),
+            shake_type: ShakeType::Conclusion,
+            socket_id: SocketId(1),
+            syn_cookie: 0,
+            peer_addr: "127.0.0.1".parse().unwrap(),
+            info: HandshakeVsInfo::V5(incoming),
+        }
+    }
+
+    fn incoming(key_size: KeySize, ext_km: Option<SrtControlPacket>) -> HsV5Info {
+        HsV5Info {
+            key_size,
+            ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
+                version: SrtVersion::CURRENT,
+                flags: SrtShakeFlags::SUPPORTED,
+                send_latency: Duration::from_millis(120),
+                recv_latency: Duration::from_millis(120),
+            })),
+            ext_km,
+            ext_group: None,
+            sid: None,
+        }
+    }
+
+    fn respond(settings: &mut ConnInitSettings, incoming: HsV5Info) -> GenHsv5Result {
+        let now = Instant::now();
+        gen_hsv5_response(
+            settings,
+            &conclusion(incoming),
+            "127.0.0.1:1234".parse().unwrap(),
+            now,
+            now,
+        )
+    }
+
+    fn assert_rejects_with(result: GenHsv5Result, expected: CoreRejectReason) {
+        match result {
+            GenHsv5Result::Reject(ConnectionReject::Rejecting(reason)) => {
+                assert_eq!(reason, expected.into())
+            }
+            GenHsv5Result::Reject(_) => panic!("expected Rejecting rejection"),
+            GenHsv5Result::Accept(_, _) => panic!("expected rejection, got accept"),
+            GenHsv5Result::NotHandled(e) => panic!("expected rejection, got not handled: {e}"),
+        }
+    }
+
+    // formerly unimplemented!("Key size mismatch"), remotely reachable
+    #[test]
+    fn key_size_mismatch_rejects() {
+        let mut settings = ConnInitSettings {
+            key_settings: Some(test_key_settings(KeySize::AES128)),
+            ..Default::default()
+        };
+        let peer_key_settings = test_key_settings(KeySize::AES256);
+        let result = respond(
+            &mut settings,
+            incoming(KeySize::AES256, Some(kmreq(&peer_key_settings))),
+        );
+
+        assert_rejects_with(result, CoreRejectReason::BadSecret);
+    }
+
+    // formerly unimplemented!("expected no secrets"), remotely reachable
+    #[test]
+    fn km_without_local_passphrase_rejects() {
+        let mut settings = ConnInitSettings {
+            key_settings: None,
+            ..Default::default()
+        };
+        let peer_key_settings = test_key_settings(KeySize::AES128);
+        let result = respond(
+            &mut settings,
+            incoming(KeySize::AES128, Some(kmreq(&peer_key_settings))),
+        );
+
+        assert_rejects_with(result, CoreRejectReason::Unsecure);
+    }
+
+    // formerly unimplemented!("Expected kmreq"), remotely reachable
+    #[test]
+    fn km_response_in_request_not_handled() {
+        let key_settings = test_key_settings(KeySize::AES128);
+        let mut settings = ConnInitSettings {
+            key_settings: Some(key_settings.clone()),
+            ..Default::default()
+        };
+        let km = match kmreq(&key_settings) {
+            SrtControlPacket::KeyRefreshRequest(km) => km,
+            _ => unreachable!(),
+        };
+        let result = respond(
+            &mut settings,
+            incoming(
+                KeySize::AES128,
+                Some(SrtControlPacket::KeyRefreshResponse(km)),
+            ),
+        );
+
+        match result {
+            GenHsv5Result::NotHandled(ConnectError::ExpectedKeyMaterialRequest) => {}
+            _ => panic!("expected NotHandled(ExpectedKeyMaterialRequest)"),
+        }
+    }
+
+    fn start_encrypted_initiation() -> (Option<SrtControlPacket>, StartedInitiator) {
+        let settings = ConnInitSettings {
+            key_settings: Some(test_key_settings(KeySize::AES128)),
+            ..Default::default()
+        };
+        let (info, initiator) = start_hsv5_initiation(settings, None, Instant::now());
+        let ext_km = match info {
+            HandshakeVsInfo::V5(info) => info.ext_km,
+            _ => unreachable!(),
+        };
+        (ext_km, initiator)
+    }
+
+    fn response_with_km(ext_km: Option<SrtControlPacket>) -> HandshakeControlInfo {
+        conclusion(HsV5Info {
+            key_size: KeySize::AES128,
+            ext_hs: Some(SrtControlPacket::HandshakeResponse(SrtHandshake {
+                version: SrtVersion::CURRENT,
+                flags: SrtShakeFlags::SUPPORTED,
+                send_latency: Duration::from_millis(120),
+                recv_latency: Duration::from_millis(120),
+            })),
+            ext_km,
+            ext_group: None,
+            sid: None,
+        })
+    }
+
+    fn finish(
+        initiator: StartedInitiator,
+        response: HandshakeControlInfo,
+    ) -> Result<ConnectionSettings, ConnectError> {
+        initiator.finish_hsv5_initiation(
+            &response,
+            "127.0.0.1:1234".parse().unwrap(),
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn initiator_accepts_matching_km_response() {
+        let (ext_km, initiator) = start_encrypted_initiation();
+        let km = match ext_km {
+            Some(SrtControlPacket::KeyRefreshRequest(km)) => km,
+            _ => panic!("expected a key material request"),
+        };
+        let response = response_with_km(Some(SrtControlPacket::KeyRefreshResponse(km)));
+
+        assert!(finish(initiator, response).is_ok());
+    }
+
+    #[test]
+    fn initiator_detects_km_response_mismatch() {
+        let (ext_km, initiator) = start_encrypted_initiation();
+        let mut km = match ext_km {
+            Some(SrtControlPacket::KeyRefreshRequest(km)) => km,
+            _ => panic!("expected a key material request"),
+        };
+        // tamper with the echoed keying material
+        km.wrapped_keys[0] ^= 0xff;
+        let response = response_with_km(Some(SrtControlPacket::KeyRefreshResponse(km)));
+
+        match finish(initiator, response) {
+            Err(ConnectError::KeyMaterialMismatch) => {}
+            r => panic!("expected KeyMaterialMismatch, got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn initiator_requires_km_response_when_encrypted() {
+        let (_, initiator) = start_encrypted_initiation();
+        let response = response_with_km(None);
+
+        match finish(initiator, response) {
+            Err(ConnectError::ExpectedKeyMaterialResponse) => {}
+            r => panic!("expected ExpectedKeyMaterialResponse, got {r:?}"),
+        }
     }
 }
