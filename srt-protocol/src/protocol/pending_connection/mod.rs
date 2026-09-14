@@ -30,6 +30,10 @@ pub enum ConnectError {
     ExpectedExtFlags,
     ExpectedNoExtFlags,
     ExpectedAccessControlResponse,
+    ExpectedKeyMaterialRequest,
+    ExpectedKeyMaterialResponse,
+    UnexpectedKeyMaterial,
+    KeyMaterialMismatch,
     ParseFailed(PacketParseError),
 }
 
@@ -113,6 +117,22 @@ impl fmt::Display for ConnectError {
             ExpectedAccessControlResponse => write!(
                 f,
                 "Expected an access control response but instead received a packet from the peer"
+            ),
+            ExpectedKeyMaterialRequest => write!(
+                f,
+                "Responder expected a key material request, but got a different key material extension"
+            ),
+            ExpectedKeyMaterialResponse => write!(
+                f,
+                "Initiator sent a key material request, but the response contained no valid key material response"
+            ),
+            UnexpectedKeyMaterial => write!(
+                f,
+                "Initiator did not request encryption, but the response contained key material"
+            ),
+            KeyMaterialMismatch => write!(
+                f,
+                "The key material response did not match the key material request"
             ),
         }
     }

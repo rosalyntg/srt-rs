@@ -28,8 +28,12 @@ pub enum SrtUriError {
     InvalidMode(String),
     #[error("Invalid parameter: {0}={1}, expected positive integer")]
     InvalidIntParameter(&'static str, String),
+    #[error("Invalid parameter: {0}={1}, expected boolean (true/false/1/0)")]
+    InvalidBoolParameter(&'static str, String),
     #[error("Unimplemented parameter: {0}")]
     UnimplementedParameter(&'static str),
+    #[error("Missing host and/or port in SRT URI for the specified mode")]
+    MissingHostOrPort,
 }
 
 pub fn url_parse(s: &str, mode_listener: bool) -> Result<Url, ParseError> {
@@ -99,9 +103,7 @@ impl TryFrom<Url> for SrtUri {
             | (Listener, None, _, _)
             | (Listener, Some(_), None, _)
             | (Caller, None, _, _)
-            | (Rendezvous, None, _, _) => {
-                unimplemented!();
-            }
+            | (Rendezvous, None, _, _) => Err(SrtUriError::MissingHostOrPort),
         }
     }
 }
@@ -168,8 +170,17 @@ impl SrtUri {
                     let value = Self::parse_int_param("conntimeo", value)?;
                     socket.connect.timeout = Duration::from_millis(value);
                 }
-                "drifttracer" => unimplemented!(),
-                "enforcedencryption" => unimplemented!(),
+                "drifttracer" => {
+                    socket.receiver.drift_tracer = Self::parse_bool_param("drifttracer", value)?;
+                }
+                "enforcedencryption" => {
+                    socket.encryption.key_negotiation =
+                        if Self::parse_bool_param("enforcedencryption", value)? {
+                            KeyNegotiation::EnforceSymmetric
+                        } else {
+                            KeyNegotiation::AllowAsymmetric
+                        };
+                }
                 "fc" => {
                     let value = Self::parse_int_param("fc", value)?;
                     socket.sender.flow_control_window_size = PacketCount(value);
@@ -182,7 +193,7 @@ impl SrtUri {
                         inputbw = Some(DataRate(value));
                     }
                 }
-                "iptos" => unimplemented!(),
+                "iptos" => return Err(UnimplementedParameter("iptos")),
                 "ipttl" => {
                     let value = Self::parse_int_param("ipttl", value)?;
                     if value > 255 {
@@ -190,14 +201,14 @@ impl SrtUri {
                     }
                     socket.connect.ip_ttl = value as u8;
                 }
-                "ipv6only" => unimplemented!(),
+                "ipv6only" => return Err(UnimplementedParameter("ipv6only")),
                 "kmpreannounce" => {
                     let value = Self::parse_int_param("kmpreannounce", value)?;
-                    socket.encryption.km_refresh.period = PacketCount(value);
+                    socket.encryption.km_refresh.pre_announcement_period = PacketCount(value);
                 }
                 "kmrefreshrate" => {
                     let value = Self::parse_int_param("kmrefreshrate", value)?;
-                    socket.encryption.km_refresh.pre_announcement_period = PacketCount(value);
+                    socket.encryption.km_refresh.period = PacketCount(value);
                 }
                 "latency" => {
                     let value = Self::parse_int_param("latency", value)?;
@@ -252,7 +263,9 @@ impl SrtUri {
                     let value = Self::parse_int_param("mss", value)?;
                     socket.session.max_segment_size = PacketSize(value);
                 }
-                "nakreport" => unimplemented!(),
+                "nakreport" => {
+                    socket.receiver.nak_report = Self::parse_bool_param("nakreport", value)?;
+                }
                 "oheadbw" => {
                     let value = Self::parse_int_param("oheadbw", value)?;
                     if value > 5 {
@@ -288,7 +301,19 @@ impl SrtUri {
                     let value = Self::parse_int_param("rcvlatency", value)?;
                     socket.receiver.latency = Duration::from_millis(value);
                 }
-                "retransmitalgo" => unimplemented!(),
+                "retransmitalgo" => {
+                    // 0 = aggressive (retransmit on every NAK), 1 = efficient (once per RTT)
+                    socket.sender.intensive_retransmission = match value.as_ref() {
+                        "0" => true,
+                        "1" => false,
+                        _ => {
+                            return Err(SrtUriError::InvalidIntParameter(
+                                "retransmitalgo",
+                                value.to_string(),
+                            ))
+                        }
+                    };
+                }
                 "sndbuf" => {
                     let value = Self::parse_int_param("sndbuf", value)?;
                     socket.sender.buffer_size = ByteCount(value);
@@ -300,7 +325,10 @@ impl SrtUri {
                 "streamid" => {
                     stream_id = Some(value);
                 }
-                "tlpktdrop" => unimplemented!(),
+                "tlpktdrop" => {
+                    socket.receiver.too_late_packet_drop =
+                        Self::parse_bool_param("tlpktdrop", value)?;
+                }
                 "transtype" => return Err(UnimplementedParameter("transtype")),
                 "tsbpdmode" => return Err(UnimplementedParameter("tsbpdmode")),
                 _ => {}
@@ -348,12 +376,21 @@ impl SrtUri {
             Ok(n) => Ok(n),
         }
     }
+
+    fn parse_bool_param(key: &'static str, value: Cow<str>) -> Result<bool, SrtUriError> {
+        match value.as_ref() {
+            "true" | "yes" | "on" | "1" => Ok(true),
+            "false" | "no" | "off" | "0" => Ok(false),
+            _ => Err(SrtUriError::InvalidBoolParameter(key, value.to_string())),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use assert_matches::assert_matches;
     use std::net::SocketAddr;
 
     #[test]
@@ -454,10 +491,69 @@ mod tests {
         socket.receiver.buffer_size = ByteCount(22_000_000);
         socket.sender.buffer_size = ByteCount(23_000_000);
         socket.sender.drop_delay = Duration::from_millis(84);
+        socket.receiver.drift_tracer = false;
+        socket.encryption.key_negotiation = KeyNegotiation::AllowAsymmetric;
+        socket.receiver.nak_report = false;
+        socket.sender.intensive_retransmission = true;
+        socket.receiver.too_late_packet_drop = false;
 
         assert_eq!(
-            SrtUri::from_str("srt://10.1.1.1:1234?conntimeo=10000&fc=50000&ipttl=32&kmpreannounce=33000&kmrefreshrate=11000&latency=42&linger=128&lossmaxttl=256&mss=1300&passphrase=passphrase1234&payloadsize=1234&pbkeylen=32&peeridletimeo=4242&rcvbuf=22000000&sndbuf=23000000&snddropdelay=84&streamid=TheStreamID"),
+            SrtUri::from_str("srt://10.1.1.1:1234?conntimeo=10000&drifttracer=false&enforcedencryption=false&fc=50000&ipttl=32&kmpreannounce=11000&kmrefreshrate=33000&latency=42&linger=128&lossmaxttl=256&mss=1300&nakreport=false&passphrase=passphrase1234&payloadsize=1234&pbkeylen=32&peeridletimeo=4242&rcvbuf=22000000&retransmitalgo=0&sndbuf=23000000&snddropdelay=84&streamid=TheStreamID&tlpktdrop=false"),
             Ok(SrtUri(CallerOptions::with("10.1.1.1:1234", Some("TheStreamID"), socket).unwrap().into()))
+        );
+    }
+
+    #[test]
+    fn parse_km_refresh_parameters() {
+        // kmrefreshrate is the switchover period, kmpreannounce the pre-announce lead;
+        // these were once swapped (https://github.com/russelltg/srt-rs: P0 fix)
+        let SrtUri(options) =
+            SrtUri::from_str("srt://10.1.1.1:1234?kmrefreshrate=4096&kmpreannounce=100").unwrap();
+        let socket = match &options {
+            BindOptions::Call(c) => &c.socket,
+            o => panic!("expected caller options, got {o:?}"),
+        };
+        assert_eq!(socket.encryption.km_refresh.period, PacketCount(4096));
+        assert_eq!(
+            socket.encryption.km_refresh.pre_announcement_period,
+            PacketCount(100)
+        );
+    }
+
+    #[test]
+    fn parse_invalid_parameters() {
+        use SrtUriError::*;
+
+        // formerly panicked with unimplemented!()
+        assert_matches!(
+            SrtUri::from_str("srt://10.1.1.1:1234?iptos=184"),
+            Err(UnimplementedParameter("iptos"))
+        );
+        assert_matches!(
+            SrtUri::from_str("srt://10.1.1.1:1234?ipv6only=1"),
+            Err(UnimplementedParameter("ipv6only"))
+        );
+        assert_matches!(
+            SrtUri::from_str("srt://10.1.1.1:1234?nakreport=maybe"),
+            Err(InvalidBoolParameter("nakreport", _))
+        );
+        assert_matches!(
+            SrtUri::from_str("srt://10.1.1.1:1234?retransmitalgo=2"),
+            Err(InvalidIntParameter("retransmitalgo", _))
+        );
+
+        // malformed mode/host/port combinations, formerly panicked with unimplemented!()
+        assert_matches!(
+            SrtUri::from_str("srt://10.1.1.1?mode=caller"),
+            Err(MissingHostOrPort)
+        );
+        assert_matches!(
+            SrtUri::from_str("srt://10.1.1.1?mode=rendezvous"),
+            Err(MissingHostOrPort)
+        );
+        assert_matches!(
+            SrtUri::from_str("srt://10.1.1.1?mode=listener"),
+            Err(MissingHostOrPort)
         );
     }
 

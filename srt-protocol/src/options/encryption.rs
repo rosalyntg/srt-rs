@@ -54,6 +54,8 @@ pub struct Encryption {
     /// Rendezvous it's a matter of luck which party becomes the Responder.
     pub key_size: KeySize,
 
+    pub key_negotiation: KeyNegotiation,
+
     /// SRTO_PASSPHRASE
     /// Sets the passphrase for encryption. This enables encryption on this party (or disables it, if
     /// an empty passphrase is passed). The password must be minimum 10 and maximum 79 characters
@@ -245,6 +247,25 @@ impl TryFrom<u16> for KeySize {
             value => Err(OptionsError::InvalidKeySize(value)),
         }
     }
+}
+
+/// SRTO_ENFORCEDENCRYPTION
+/// This option enforces that both connection parties have the same passphrase set, or both do not set the passphrase, otherwise the connection is rejected.
+///
+/// When this option is set to FALSE on both connection parties, the connection is allowed even if the passphrase differs on both parties, or it was set only on one party. Note that the party that has set a passphrase is still allowed to send data over the network. However, the receiver will not be able to decrypt that data and will not deliver it to the application. The party that has set no passphrase can send (unencrypted) data that will be successfully received by its peer.
+///
+/// This option can be used in some specific situations when the user knows both parties of the connection, so there's no possible situation of a rogue sender and can be useful in situations where it is important to know whether a connection is possible. The inability to decrypt an incoming transmission can be then reported as a different kind of problem.
+///
+/// IMPORTANT: There is unusual and unobvious behavior when this flag is TRUE on the caller and FALSE on the listener, and the passphrase was mismatched. On the listener side the connection will be established and broken right after, resulting in a short-lived "spurious" connection report on the listener socket. This way, a socket will be available for retrieval from an srt_accept call for a very short time, after which it will be removed from the listener backlog just as if no connection attempt was made at all. If the application is fast enough to react on an incoming connection, it will retrieve it, only to learn that it is already broken. This also makes possible a scenario where SRT_EPOLL_IN is reported on a listener socket, but then an srt_accept call reports an SRT_EASYNCRCV error. How fast the connection gets broken depends on the network parameters -- in particular, whether the UMSG_SHUTDOWN message sent by the caller is delivered (which takes one RTT in this case) or missed during the interval from its creation up to the connection timeout (default = 5 seconds). It is therefore strongly recommended that you only set this flag to FALSE on the listener when you are able to ensure that it is also set to FALSE on the caller side.
+#[derive(Clone, Default, Debug, Eq, PartialEq)]
+pub enum KeyNegotiation {
+    #[default]
+    /// SRTO_ENFORCEDENCRYPTION = true
+    EnforceSymmetric,
+    /// SRTO_ENFORCEDENCRYPTION = false
+    AllowAsymmetric,
+    /// SRTO_SENDER
+    PrioritizeAsSender,
 }
 
 #[cfg(test)]

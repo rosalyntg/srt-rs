@@ -627,14 +627,32 @@ impl ControlTypes {
                                         if !extensions.contains(ExtFlags::CONFIG) {
                                             warn!("Handshake contains config extension type {} without CONFIG flag!", pack_type);
                                         }
-                                        match SrtControlPacket::parse(pack_type, &mut buffer)? {
+                                        match SrtControlPacket::parse(pack_type, &mut buffer) {
                                             //5 = sid:
-                                            SrtControlPacket::StreamId(stream_id) => {
+                                            Ok(SrtControlPacket::StreamId(stream_id)) => {
                                                 sid = Some(stream_id)
                                             }
-                                            _ => unimplemented!("Implement other kinds"),
+                                            // congestion (6), filter (7), and group (8)
+                                            // extensions are not supported yet; ignore them
+                                            // rather than rejecting the handshake
+                                            Ok(other) => warn!(
+                                                "Ignoring unsupported handshake extension: {:?}",
+                                                other
+                                            ),
+                                            Err(PacketParseError::UnsupportedSrtExtensionType(
+                                                ty,
+                                            )) => {
+                                                warn!("Ignoring unrecognized handshake extension type {}", ty)
+                                            }
+                                            Err(e) => return Err(e),
                                         }
                                     }
+                                }
+                                // skip any unparsed remainder of this extension so the
+                                // next extension header is read from the right offset
+                                let leftover = buffer.remaining();
+                                if leftover > 0 {
+                                    buffer.advance(leftover);
                                 }
                                 buf = buffer.into_inner();
                             }
@@ -727,6 +745,23 @@ impl ControlTypes {
                 let mut loss_info = Vec::new();
                 while buf.remaining() >= 4 {
                     loss_info.push(buf.get_u32());
+                }
+
+                // validate the compressed ranges so that decompression is
+                // total: a range start (first bit set) must be followed by a
+                // range end that is circularly after it
+                let mut iter = loss_info.iter();
+                while let Some(&word) = iter.next() {
+                    if word & (1 << 31) != 0 {
+                        let start = SeqNumber::new_truncate(word);
+                        let end = match iter.next() {
+                            Some(&end) if end & (1 << 31) == 0 => SeqNumber::new_truncate(end),
+                            _ => return Err(PacketParseError::BadLossList),
+                        };
+                        if start >= end {
+                            return Err(PacketParseError::BadLossList);
+                        }
+                    }
                 }
 
                 Ok(ControlTypes::Nak(CompressedLossList(loss_info)))
@@ -1426,6 +1461,120 @@ mod test {
                 }),
             }),
         });
+    }
+
+    fn append_extension(buf: &mut Vec<u8>, ext: SrtControlPacket) {
+        buf.extend_from_slice(&ext.type_id().to_be_bytes());
+        buf.extend_from_slice(&ext.size_words().to_be_bytes());
+        ext.serialize(buf);
+    }
+
+    fn conclusion_handshake(sid: Option<String>) -> ControlPacket {
+        ControlPacket {
+            timestamp: TimeStamp::from_micros(0),
+            dest_sockid: SocketId(0),
+            control_type: ControlTypes::Handshake(HandshakeControlInfo {
+                init_seq_num: SeqNumber::new_truncate(1_827_131),
+                max_packet_size: PacketSize(1500),
+                max_flow_size: PacketCount(25600),
+                shake_type: ShakeType::Conclusion,
+                socket_id: SocketId(1231),
+                syn_cookie: 0,
+                peer_addr: "127.0.0.1".parse().unwrap(),
+                info: HandshakeVsInfo::V5(HsV5Info {
+                    key_size: KeySize::Unspecified,
+                    ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
+                        version: SrtVersion::CURRENT,
+                        flags: SrtShakeFlags::SUPPORTED,
+                        send_latency: Duration::from_millis(120),
+                        recv_latency: Duration::from_millis(120),
+                    })),
+                    ext_km: None,
+                    ext_group: None,
+                    sid,
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn unsupported_handshake_extensions_are_ignored_test() {
+        // a conclusion handshake from a peer that negotiates congestion control,
+        // packet filter, or group membership extensions (e.g. libsrt 1.5.x with
+        // FEC or bonding enabled) must still parse; the unsupported extensions
+        // are skipped and extensions after them still apply
+        let mut buf = vec![];
+        conclusion_handshake(None).serialize(&mut buf);
+
+        append_extension(&mut buf, SrtControlPacket::Congestion("live".into()));
+        append_extension(
+            &mut buf,
+            SrtControlPacket::Filter(FilterSpec([("cols".to_string(), "10".to_string())].into())),
+        );
+        append_extension(
+            &mut buf,
+            SrtControlPacket::Group {
+                ty: GroupType::Broadcast,
+                flags: GroupFlags::MSG_SYNC,
+                weight: 1,
+            },
+        );
+        // an unrecognized (future) extension type
+        buf.extend_from_slice(&0x7f_u16.to_be_bytes());
+        buf.extend_from_slice(&1_u16.to_be_bytes());
+        buf.extend_from_slice(&[1, 2, 3, 4]);
+        // the stream id after the ignored extensions must still be picked up
+        append_extension(&mut buf, SrtControlPacket::StreamId("abc".into()));
+
+        let parsed = ControlPacket::parse(&mut Cursor::new(&buf), false).unwrap();
+        match parsed.control_type {
+            ControlTypes::Handshake(HandshakeControlInfo {
+                info: HandshakeVsInfo::V5(v5),
+                ..
+            }) => assert_eq!(v5.sid.as_deref(), Some("abc")),
+            c => panic!("expected v5 handshake, got {c:?}"),
+        }
+    }
+
+    #[test]
+    fn nak_with_malformed_ranges_fails_to_parse_test() {
+        const RANGE: u32 = 1 << 31;
+        for loss_list in [
+            vec![10 | RANGE],             // unterminated range
+            vec![10 | RANGE, 5],          // backwards range
+            vec![10 | RANGE, 12 | RANGE], // range end marked as a range start
+        ] {
+            let packet = ControlPacket {
+                timestamp: TimeStamp::from_micros(0),
+                dest_sockid: SocketId(0),
+                control_type: ControlTypes::Nak(CompressedLossList(loss_list.clone())),
+            };
+            let mut buf = vec![];
+            packet.serialize(&mut buf);
+
+            assert!(
+                matches!(
+                    ControlPacket::parse(&mut Cursor::new(&buf), false),
+                    Err(PacketParseError::BadLossList)
+                ),
+                "expected {loss_list:?} to fail to parse"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_handshake_extension_test() {
+        // a group extension that claims a size of 0 words must fail to parse
+        // gracefully, not panic
+        let mut buf = vec![];
+        conclusion_handshake(None).serialize(&mut buf);
+
+        buf.extend_from_slice(&8_u16.to_be_bytes());
+        buf.extend_from_slice(&0_u16.to_be_bytes());
+        // trailing data so the extension parse loop processes the header above
+        buf.extend_from_slice(&[0; 8]);
+
+        assert!(ControlPacket::parse(&mut Cursor::new(&buf), false).is_err());
     }
 
     #[test]

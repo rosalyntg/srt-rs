@@ -91,7 +91,7 @@ where
 pub struct DecompressLossList<I> {
     iterator: I,
 
-    loop_next_end: Option<(u32, u32)>,
+    loop_next_end: Option<(SeqNumber, SeqNumber)>,
 }
 
 impl<I: Iterator<Item = u32>> Iterator for DecompressLossList<I> {
@@ -103,13 +103,13 @@ impl<I: Iterator<Item = u32>> Iterator for DecompressLossList<I> {
                 // loop is over
                 self.loop_next_end = None;
 
-                Some(SeqNumber::new_truncate(next))
+                Some(next)
             }
             Some((next, end)) => {
                 // continue the loop
                 self.loop_next_end = Some((next + 1, end));
 
-                Some(SeqNumber::new_truncate(next))
+                Some(next)
             }
             None => {
                 // no current loop
@@ -118,16 +118,21 @@ impl<I: Iterator<Item = u32>> Iterator for DecompressLossList<I> {
                 // is this a loop start
                 if next & (1 << 31) != 0 {
                     // set the first bit to zero
-                    let next_num = next & !(1 << 31);
-                    self.loop_next_end = Some((
-                        next_num + 1,
-                        match self.iterator.next() {
-                            Some(i) => i,
-                            None => panic!("unterminated loop while decompressing loss list"),
-                        },
-                    ));
+                    let start = SeqNumber::new_truncate(next);
+                    match self.iterator.next() {
+                        // only start a loop for a (circularly) forward range;
+                        // a malformed range is treated as its start alone
+                        Some(end) => {
+                            let end = SeqNumber::new_truncate(end);
+                            if end > start {
+                                self.loop_next_end = Some((start + 1, end));
+                            }
+                        }
+                        // an unterminated range is treated as its start alone
+                        None => {}
+                    }
 
-                    Some(SeqNumber::new_truncate(next_num))
+                    Some(start)
                 } else {
                     // no looping is possible
                     Some(SeqNumber::new_truncate(next))
@@ -194,8 +199,31 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "unterminated loop")]
-    fn unterminated_loop() {
-        let _ = decompress_loss_list([10 | ONE].iter().copied()).collect::<Vec<_>>();
+    fn unterminated_range_is_lenient() {
+        // formerly panicked; remotely reachable via a crafted NAK
+        assert_eq!(
+            decompress_loss_list([10 | ONE].iter().copied()).collect::<Vec<_>>(),
+            vec![SeqNumber(10)]
+        );
+    }
+
+    #[test]
+    fn backwards_range_is_lenient() {
+        // formerly iterated for ~2^32 steps; remotely reachable via a crafted NAK
+        assert_eq!(
+            decompress_loss_list([10 | ONE, 5].iter().copied()).collect::<Vec<_>>(),
+            vec![SeqNumber(10)]
+        );
+    }
+
+    #[test]
+    fn wrapping_range_terminates() {
+        // a legitimate range that crosses the sequence number wrap point;
+        // formerly iterated for ~2^32 steps
+        let max = SeqNumber::MAX - 1; // the largest representable sequence number
+        assert_eq!(
+            decompress_loss_list([max | ONE, 1].iter().copied()).collect::<Vec<_>>(),
+            vec![SeqNumber(max), SeqNumber(0), SeqNumber(1)]
+        );
     }
 }
