@@ -292,6 +292,7 @@ mod test {
             ConnInitSettings {
                 local_sockid: TEST_SOCKID,
                 key_settings: None,
+                key_negotiation: Default::default(),
                 key_refresh: Default::default(),
                 send_latency: Duration::from_millis(20),
                 recv_latency: Duration::from_millis(20),
@@ -303,6 +304,7 @@ mod test {
                 max_flow_size: options::PacketCount(8192),
                 peer_idle_timeout: Duration::from_secs(5),
                 too_late_packet_drop: true,
+                nak_report: true,
             },
             sid,
             random(),

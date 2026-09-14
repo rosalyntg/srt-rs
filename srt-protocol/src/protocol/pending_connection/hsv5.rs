@@ -10,7 +10,21 @@ use crate::{connection::ConnectionSettings, options::*, packet::*, settings::*};
 
 use super::{ConnectError, ConnectionReject};
 
+/// The capability flags to advertise in the handshake: the statically
+/// supported set plus the capabilities enabled by configuration
+fn advertised_flags(settings: &ConnInitSettings) -> SrtShakeFlags {
+    let mut flags = SrtShakeFlags::SUPPORTED;
+    if settings.too_late_packet_drop {
+        flags |= SrtShakeFlags::TLPKTDROP;
+    }
+    if settings.nak_report {
+        flags |= SrtShakeFlags::NAKREPORT;
+    }
+    flags
+}
+
 #[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
 pub enum GenHsv5Result {
     Accept(HandshakeVsInfo, ConnectionSettings),
     NotHandled(ConnectError),
@@ -65,42 +79,41 @@ pub fn gen_access_control_response(
     };
 
     // crypto
+    let allow_asymmetric = matches!(settings.key_negotiation, KeyNegotiation::AllowAsymmetric);
     let cipher = match (&settings.key_settings, &incoming.ext_km) {
         // ok, both sides have crypto
         (Some(key_settings), Some(SrtControlPacket::KeyRefreshRequest(km))) => {
-            if incoming.key_size != KeySize::Unspecified
+            let key_size_mismatch = incoming.key_size != KeySize::Unspecified
                 && key_settings.key_size != KeySize::Unspecified
-                && key_settings.key_size != incoming.key_size
-            {
-                return GenHsv5Result::Reject(ConnectionReject::Rejecting(
-                    CoreRejectReason::BadSecret.into(),
-                ));
-            }
-
-            let cipher = match CipherSettings::new(key_settings, &settings.key_refresh, km) {
-                Ok(cm) => cm,
-                Err(_) => {
+                && key_settings.key_size != incoming.key_size;
+            let cipher = if key_size_mismatch {
+                None
+            } else {
+                CipherSettings::new(key_settings, &settings.key_refresh, km).ok()
+            };
+            match cipher {
+                Some(cipher) => Some(cipher),
+                // SRTO_ENFORCEDENCRYPTION=false: a passphrase/key-size
+                // mismatch still connects, without a usable key; the peer's
+                // encrypted data will not be decryptable
+                None if allow_asymmetric => None,
+                None => {
                     return GenHsv5Result::Reject(ConnectionReject::Rejecting(
                         CoreRejectReason::BadSecret.into(),
                     ))
                 }
-            };
-            Some(cipher)
+            }
         }
         // ok, neither have crypto
         (None, None) => None,
-        // bad cases
         // the key material extension was not a key material request
         (Some(_), Some(_)) => {
             return GenHsv5Result::NotHandled(ConnectError::ExpectedKeyMaterialRequest)
         }
-        (Some(_), None) => {
-            return GenHsv5Result::Reject(ConnectionReject::Rejecting(
-                CoreRejectReason::Unsecure.into(),
-            ))
-        }
-        // the peer requires encryption, but we have no passphrase
-        (None, Some(_)) => {
+        // only one side has a passphrase: allowed without a usable key when
+        // SRTO_ENFORCEDENCRYPTION is disabled, rejected otherwise
+        (Some(_), None) | (None, Some(_)) if allow_asymmetric => None,
+        (Some(_), None) | (None, Some(_)) => {
             return GenHsv5Result::Reject(ConnectionReject::Rejecting(
                 CoreRejectReason::Unsecure.into(),
             ))
@@ -127,7 +140,7 @@ pub fn gen_access_control_response(
                 .unwrap_or(KeySize::Unspecified),
             ext_hs: Some(SrtControlPacket::HandshakeResponse(SrtHandshake {
                 version: SrtVersion::CURRENT,
-                flags: SrtShakeFlags::SUPPORTED,
+                flags: advertised_flags(settings),
                 send_latency: settings.send_latency,
                 recv_latency: settings.recv_latency,
             })),
@@ -153,7 +166,10 @@ pub fn gen_access_control_response(
             send_buffer_size: settings.send_buffer_size,
             statistics_interval: settings.statistics_interval,
             peer_idle_timeout: settings.peer_idle_timeout,
-            too_late_packet_drop: settings.too_late_packet_drop,
+            too_late_packet_drop: settings.too_late_packet_drop
+                && hs.flags.contains(SrtShakeFlags::TLPKTDROP),
+            nak_report: settings.nak_report,
+            peer_flags: hs.flags,
         },
     )
 }
@@ -197,7 +213,7 @@ pub fn start_hsv5_initiation(
             key_size: self_crypto_size,
             ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
                 version: SrtVersion::CURRENT,
-                flags: SrtShakeFlags::SUPPORTED,
+                flags: advertised_flags(&settings),
                 send_latency: settings.send_latency,
                 recv_latency: settings.recv_latency,
             })),
@@ -235,6 +251,10 @@ impl StartedInitiator {
 
         // validate the key material response: the responder echoes the keying
         // material it accepted, which must match what we sent in the request
+        let allow_asymmetric = matches!(
+            self.settings.key_negotiation,
+            KeyNegotiation::AllowAsymmetric
+        );
         match (&self.cipher, &incoming.ext_km) {
             (Some(cipher), Some(SrtControlPacket::KeyRefreshResponse(km))) => {
                 if cipher.wrap_keying_material().as_ref() != Some(km) {
@@ -242,6 +262,13 @@ impl StartedInitiator {
                 }
             }
             (None, None) => {}
+            // SRTO_ENFORCEDENCRYPTION=false: the responder could not (or did
+            // not) key the connection; we keep our key and the peer will not
+            // be able to decrypt our data
+            (Some(_), None) if allow_asymmetric => {}
+            // SRTO_ENFORCEDENCRYPTION=false: unsolicited key material from
+            // the responder is ignored
+            (None, Some(_)) if allow_asymmetric => {}
             (Some(_), Some(_)) | (Some(_), None) => {
                 return Err(ConnectError::ExpectedKeyMaterialResponse)
             }
@@ -267,7 +294,10 @@ impl StartedInitiator {
             send_buffer_size: self.settings.send_buffer_size,
             statistics_interval: self.settings.statistics_interval,
             peer_idle_timeout: self.settings.peer_idle_timeout,
-            too_late_packet_drop: self.settings.too_late_packet_drop,
+            too_late_packet_drop: self.settings.too_late_packet_drop
+                && hs.flags.contains(SrtShakeFlags::TLPKTDROP),
+            nak_report: self.settings.nak_report,
+            peer_flags: hs.flags,
         })
     }
 }
@@ -307,12 +337,16 @@ mod tests {
         }
     }
 
-    fn incoming(key_size: KeySize, ext_km: Option<SrtControlPacket>) -> HsV5Info {
+    fn incoming_with_flags(
+        key_size: KeySize,
+        ext_km: Option<SrtControlPacket>,
+        flags: SrtShakeFlags,
+    ) -> HsV5Info {
         HsV5Info {
             key_size,
             ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
                 version: SrtVersion::CURRENT,
-                flags: SrtShakeFlags::SUPPORTED,
+                flags,
                 send_latency: Duration::from_millis(120),
                 recv_latency: Duration::from_millis(120),
             })),
@@ -320,6 +354,10 @@ mod tests {
             ext_group: None,
             sid: None,
         }
+    }
+
+    fn incoming(key_size: KeySize, ext_km: Option<SrtControlPacket>) -> HsV5Info {
+        incoming_with_flags(key_size, ext_km, SrtShakeFlags::SUPPORTED)
     }
 
     fn respond(settings: &mut ConnInitSettings, incoming: HsV5Info) -> GenHsv5Result {
@@ -479,5 +517,203 @@ mod tests {
             Err(ConnectError::ExpectedKeyMaterialResponse) => {}
             r => panic!("expected ExpectedKeyMaterialResponse, got {r:?}"),
         }
+    }
+
+    fn assert_accepts_unkeyed(result: GenHsv5Result) {
+        match result {
+            GenHsv5Result::Accept(info, settings) => {
+                assert!(settings.cipher.is_none());
+                match info {
+                    HandshakeVsInfo::V5(info) => {
+                        assert!(info.ext_km.is_none());
+                        assert_eq!(info.key_size, KeySize::Unspecified);
+                    }
+                    i => panic!("expected v5 info, got {i:?}"),
+                }
+            }
+            GenHsv5Result::NotHandled(e) => panic!("expected accept, got not handled: {e}"),
+            GenHsv5Result::Reject(r) => panic!("expected accept, got rejection: {r:?}"),
+        }
+    }
+
+    // SRTO_ENFORCEDENCRYPTION=false cases
+
+    #[test]
+    fn allow_asymmetric_accepts_keyless_caller() {
+        let mut settings = ConnInitSettings {
+            key_settings: Some(test_key_settings(KeySize::AES128)),
+            key_negotiation: KeyNegotiation::AllowAsymmetric,
+            ..Default::default()
+        };
+        assert_accepts_unkeyed(respond(&mut settings, incoming(KeySize::Unspecified, None)));
+    }
+
+    #[test]
+    fn allow_asymmetric_accepts_encrypted_caller_without_local_passphrase() {
+        let mut settings = ConnInitSettings {
+            key_settings: None,
+            key_negotiation: KeyNegotiation::AllowAsymmetric,
+            ..Default::default()
+        };
+        let peer_key_settings = test_key_settings(KeySize::AES128);
+        assert_accepts_unkeyed(respond(
+            &mut settings,
+            incoming(KeySize::AES128, Some(kmreq(&peer_key_settings))),
+        ));
+    }
+
+    #[test]
+    fn allow_asymmetric_accepts_passphrase_mismatch() {
+        let mut settings = ConnInitSettings {
+            key_settings: Some(KeySettings {
+                key_size: KeySize::AES128,
+                passphrase: "a_different_password".to_string().try_into().unwrap(),
+            }),
+            key_negotiation: KeyNegotiation::AllowAsymmetric,
+            ..Default::default()
+        };
+        let peer_key_settings = test_key_settings(KeySize::AES128);
+        assert_accepts_unkeyed(respond(
+            &mut settings,
+            incoming(KeySize::AES128, Some(kmreq(&peer_key_settings))),
+        ));
+    }
+
+    // capability-flag negotiation
+
+    fn initiation_flags(settings: ConnInitSettings) -> SrtShakeFlags {
+        let (info, _) = start_hsv5_initiation(settings, None, Instant::now());
+        match info {
+            HandshakeVsInfo::V5(HsV5Info {
+                ext_hs: Some(SrtControlPacket::HandshakeRequest(hs)),
+                ..
+            }) => hs.flags,
+            i => panic!("expected handshake request, got {i:?}"),
+        }
+    }
+
+    #[test]
+    fn advertises_tlpktdrop_capability() {
+        let flags = initiation_flags(ConnInitSettings {
+            too_late_packet_drop: true,
+            ..Default::default()
+        });
+        assert!(flags.contains(SrtShakeFlags::TLPKTDROP));
+
+        let flags = initiation_flags(ConnInitSettings {
+            too_late_packet_drop: false,
+            ..Default::default()
+        });
+        assert!(!flags.contains(SrtShakeFlags::TLPKTDROP));
+    }
+
+    #[test]
+    fn advertises_nakreport_capability() {
+        let flags = initiation_flags(ConnInitSettings {
+            nak_report: true,
+            ..Default::default()
+        });
+        assert!(flags.contains(SrtShakeFlags::NAKREPORT));
+
+        let flags = initiation_flags(ConnInitSettings {
+            nak_report: false,
+            ..Default::default()
+        });
+        assert!(!flags.contains(SrtShakeFlags::NAKREPORT));
+    }
+
+    #[test]
+    fn responder_negotiates_tlpktdrop_with_peer() {
+        // local on, peer advertises: stays on
+        let mut settings = ConnInitSettings {
+            too_late_packet_drop: true,
+            ..Default::default()
+        };
+        let peer_flags = SrtShakeFlags::SUPPORTED | SrtShakeFlags::TLPKTDROP;
+        match respond(
+            &mut settings,
+            incoming_with_flags(KeySize::Unspecified, None, peer_flags),
+        ) {
+            GenHsv5Result::Accept(_, connection) => assert!(connection.too_late_packet_drop),
+            r => panic!("expected accept, got {r:?}"),
+        }
+
+        // local on, peer does not advertise: negotiated off
+        let mut settings = ConnInitSettings {
+            too_late_packet_drop: true,
+            ..Default::default()
+        };
+        match respond(
+            &mut settings,
+            incoming_with_flags(KeySize::Unspecified, None, SrtShakeFlags::SUPPORTED),
+        ) {
+            GenHsv5Result::Accept(_, connection) => assert!(!connection.too_late_packet_drop),
+            r => panic!("expected accept, got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn initiator_negotiates_tlpktdrop_with_peer() {
+        let start = |tlpktdrop| {
+            let settings = ConnInitSettings {
+                too_late_packet_drop: tlpktdrop,
+                ..Default::default()
+            };
+            let (_, initiator) = start_hsv5_initiation(settings, None, Instant::now());
+            initiator
+        };
+        let response = |flags| {
+            conclusion(HsV5Info {
+                key_size: KeySize::Unspecified,
+                ext_hs: Some(SrtControlPacket::HandshakeResponse(SrtHandshake {
+                    version: SrtVersion::CURRENT,
+                    flags,
+                    send_latency: Duration::from_millis(120),
+                    recv_latency: Duration::from_millis(120),
+                })),
+                ext_km: None,
+                ext_group: None,
+                sid: None,
+            })
+        };
+
+        let with_flag = SrtShakeFlags::SUPPORTED | SrtShakeFlags::TLPKTDROP;
+        let connection = finish(start(true), response(with_flag)).unwrap();
+        assert!(connection.too_late_packet_drop);
+
+        let connection = finish(start(true), response(SrtShakeFlags::SUPPORTED)).unwrap();
+        assert!(!connection.too_late_packet_drop);
+
+        let connection = finish(start(false), response(with_flag)).unwrap();
+        assert!(!connection.too_late_packet_drop);
+    }
+
+    #[test]
+    fn peer_flags_are_recorded() {
+        let mut settings = ConnInitSettings::default();
+        let peer_flags =
+            SrtShakeFlags::SUPPORTED | SrtShakeFlags::NAKREPORT | SrtShakeFlags::TLPKTDROP;
+        match respond(
+            &mut settings,
+            incoming_with_flags(KeySize::Unspecified, None, peer_flags),
+        ) {
+            GenHsv5Result::Accept(_, connection) => assert_eq!(connection.peer_flags, peer_flags),
+            r => panic!("expected accept, got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn allow_asymmetric_initiator_tolerates_missing_km_response() {
+        let settings = ConnInitSettings {
+            key_settings: Some(test_key_settings(KeySize::AES128)),
+            key_negotiation: KeyNegotiation::AllowAsymmetric,
+            ..Default::default()
+        };
+        let (_, initiator) = start_hsv5_initiation(settings, None, Instant::now());
+        let response = response_with_km(None);
+
+        // the initiator keeps its key: it encrypts, even if the peer drops
+        let connection = finish(initiator, response).unwrap();
+        assert!(connection.cipher.is_some());
     }
 }

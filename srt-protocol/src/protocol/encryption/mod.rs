@@ -13,7 +13,6 @@ use stream::KeyMaterialError;
 #[derive(Debug, Eq, PartialEq)]
 pub enum DecryptionError {
     // "Tried to decrypt but key was none"
-    UnexpectedUnencryptedPacket(DataPacket),
     UnexpectedEncryptedPacket(DataPacket),
     EncryptionFailure,
     DecryptionFailure,
@@ -31,8 +30,10 @@ impl Decryption {
         use DecryptionError::*;
         let mut packet = packet;
         match (packet.encryption, &self.0) {
-            (DataEncryption::None, None) => Ok((0, packet)),
-            (DataEncryption::None, Some(_)) => Err(UnexpectedUnencryptedPacket(packet)),
+            // unencrypted packets are accepted even when encryption is
+            // configured: this is how the peer without a passphrase sends
+            // data when SRTO_ENFORCEDENCRYPTION is disabled
+            (DataEncryption::None, _) => Ok((0, packet)),
             (DataEncryption::Even | DataEncryption::Odd, None) => {
                 Err(UnexpectedEncryptedPacket(packet))
             }
@@ -243,11 +244,9 @@ mod tests {
 
         let new_packet = |encryption| data_packet(encryption, "test decryption_falureR");
 
+        // unencrypted packets pass through even when keys are configured
         let packet = new_packet(DataEncryption::None);
-        assert_eq!(
-            with_keys(true).decrypt(packet.clone()),
-            Err(UnexpectedUnencryptedPacket(packet))
-        );
+        assert_eq!(with_keys(true).decrypt(packet.clone()), Ok((0, packet)));
 
         let packet = new_packet(DataEncryption::Even);
         assert_eq!(

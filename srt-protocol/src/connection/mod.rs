@@ -65,7 +65,15 @@ pub struct ConnectionSettings {
     /// The Too-Late Packet Drop (TLPKTDROP) mechanism allows the sender to
     /// drop packets that have no chance to be delivered in time, and allows
     /// the receiver to skip missing packets that have not been delivered in time
+    /// This is the negotiated value: enabled locally AND advertised by the peer
     pub too_late_packet_drop: bool,
+
+    /// Periodic NAK reports (SRTO_NAKREPORT): when enabled, the receiver
+    /// repeats loss reports until the loss is recovered or dropped
+    pub nak_report: bool,
+
+    /// The capability flags the peer advertised in its handshake
+    pub peer_flags: SrtShakeFlags,
 
     pub peer_idle_timeout: Duration,
 
@@ -251,7 +259,7 @@ impl DuplexConnection {
         if self.timers.check_full_ack(now).is_some() {
             self.receiver().on_full_ack_event(now);
         }
-        if self.timers.check_nak(now).is_some() {
+        if self.timers.check_nak(now).is_some() && self.settings.nak_report {
             self.receiver().on_nak_event(now);
         }
         if self.timers.check_peer_idle_timeout(now).is_some() {
@@ -493,6 +501,8 @@ mod duplex_connection {
                 statistics_interval: Duration::from_secs(10),
                 peer_idle_timeout: Duration::from_secs(5),
                 too_late_packet_drop: true,
+                nak_report: true,
+                peer_flags: SrtShakeFlags::SUPPORTED,
             },
             handshake: crate::protocol::handshake::Handshake::Connector,
         }
@@ -662,6 +672,67 @@ mod duplex_connection {
                 remote_addr()
             ))
         );
+    }
+
+    fn count_naks_sent(nak_report: bool) -> usize {
+        let start = Instant::now();
+        let mut connection = new_connection(start);
+        connection.settings.nak_report = nak_report;
+        let mut connection = DuplexConnection::new(connection);
+
+        let data = |seq: u32, now: Instant| {
+            Data(DataPacket {
+                seq_number: SeqNumber(seq),
+                message_loc: PacketLocation::ONLY,
+                in_order_delivery: false,
+                encryption: DataEncryption::None,
+                retransmitted: false,
+                message_number: MsgNumber(seq),
+                timestamp: TimeStamp::MIN + (now - start),
+                dest_sockid: local_sockid(),
+                payload: Bytes::from_static(b"hello"),
+            })
+        };
+
+        fn is_nak(action: &Action) -> bool {
+            matches!(
+                action,
+                Action::SendPacket((
+                    Packet::Control(ControlPacket {
+                        control_type: ControlTypes::Nak(_),
+                        ..
+                    }),
+                    _,
+                ))
+            )
+        }
+
+        let mut now = start;
+        let mut naks = 0;
+
+        // packet 0 arrives, packet 1 is lost, packet 2 arrives: loss detected
+        if is_nak(&connection.handle_input(now, Input::Packet(Ok((data(0, now), remote_addr()))))) {
+            naks += 1;
+        }
+        if is_nak(&connection.handle_input(now, Input::Packet(Ok((data(2, now), remote_addr()))))) {
+            naks += 1;
+        }
+
+        // drive the connection for a TSBPD window; with periodic NAK enabled
+        // the loss is re-reported, without it only the initial report is sent
+        while now < start + TSBPD {
+            now += 10 * MILLIS;
+            if is_nak(&connection.handle_input(now, Input::Timer)) {
+                naks += 1;
+            }
+        }
+        naks
+    }
+
+    #[test]
+    fn periodic_nak_reports_follow_nak_report_setting() {
+        assert_eq!(count_naks_sent(false), 1);
+        assert!(count_naks_sent(true) > 1);
     }
 
     #[test]
