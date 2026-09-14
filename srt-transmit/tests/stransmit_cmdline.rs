@@ -26,16 +26,9 @@ const STRANSMIT_NAME: &str = "srt-transmit.exe";
 const STRANSMIT_NAME: &str = "srt-transmit";
 
 fn find_stransmit_rs() -> PathBuf {
-    let mut stransmit_rs_path = env::current_exe().unwrap();
-    stransmit_rs_path.pop();
-
-    stransmit_rs_path.push(STRANSMIT_NAME);
-
-    if !stransmit_rs_path.exists() {
-        stransmit_rs_path.pop();
-        stransmit_rs_path.pop();
-        stransmit_rs_path.push(STRANSMIT_NAME);
-    }
+    // cargo sets this for integration tests of the crate defining the binary,
+    // regardless of the target/build-dir layout
+    let stransmit_rs_path = PathBuf::from(env!("CARGO_BIN_EXE_srt-transmit"));
 
     assert!(
         stransmit_rs_path.exists(),
