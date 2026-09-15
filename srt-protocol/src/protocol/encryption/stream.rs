@@ -1,11 +1,23 @@
 use std::fmt::Debug;
 
 use aes::cipher::StreamCipher;
+use aes_gcm::{
+    aead::{consts::U12, AeadInPlace, KeyInit},
+    AesGcm, Tag,
+};
+use bytes::BytesMut;
 use cipher::KeyIvInit;
 
 type Aes128Ctr = ctr::Ctr64BE<aes::Aes128>;
 type Aes192Ctr = ctr::Ctr64BE<aes::Aes192>;
 type Aes256Ctr = ctr::Ctr64BE<aes::Aes256>;
+
+type Aes128Gcm = AesGcm<aes::Aes128, U12>;
+type Aes192Gcm = AesGcm<aes::Aes192, U12>;
+type Aes256Gcm = AesGcm<aes::Aes256, U12>;
+
+/// The AES-GCM authentication tag appended to each encrypted payload
+pub const GCM_TAG_SIZE: usize = 16;
 
 use crate::{
     packet::*,
@@ -21,30 +33,29 @@ pub enum KeyMaterialError {
     InvalidKeyFlags(KeyFlags, KeySize, usize),
     InvalidInitializationVector(WrapInitializationVector),
     InvalidRefreshResponse(KeyingMaterialMessage),
+    UnsupportedCipher(CipherType),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StreamEncryptionKeys {
+    cipher: CipherType,
     salt: Salt,
     even_key: Option<EncryptionKey>,
     odd_key: Option<EncryptionKey>,
 }
 
 impl StreamEncryptionKeys {
-    pub fn new(salt: Salt) -> Self {
+    pub fn new_random(key_size: KeySize, cipher: CipherType) -> Self {
         Self {
-            salt,
-            even_key: None,
-            odd_key: None,
-        }
-    }
-
-    pub fn new_random(key_size: KeySize) -> Self {
-        Self {
+            cipher,
             salt: Salt::new_random(),
             even_key: Some(EncryptionKey::new_random(key_size)),
             odd_key: Some(EncryptionKey::new_random(key_size)),
         }
+    }
+
+    pub fn cipher(&self) -> CipherType {
+        self.cipher
     }
 
     pub fn commission_next_key(
@@ -78,6 +89,9 @@ impl StreamEncryptionKeys {
     ) -> Result<Self, KeyMaterialError> {
         use KeyMaterialError::*;
         // TODO: revisit errors, KeyingMaterialMessage has a lot of fields that ought be validated
+        if !matches!(key_material.cipher, CipherType::Ctr | CipherType::Gcm) {
+            return Err(UnsupportedCipher(key_material.cipher));
+        }
         let salt = Salt::try_from(key_material.salt.as_slice()).map_err(|_| InvalidSaltLength)?;
         let kek = KeyEncryptionKey::new(key_settings, &salt);
 
@@ -111,6 +125,7 @@ impl StreamEncryptionKeys {
         };
 
         Ok(StreamEncryptionKeys {
+            cipher: key_material.cipher,
             salt,
             even_key,
             odd_key,
@@ -139,51 +154,124 @@ impl StreamEncryptionKeys {
                 (None, None) => return None,
             },
             keki: 0, // xxx
-            cipher: CipherType::Ctr,
-            auth: Auth::None,
+            cipher: self.cipher,
+            auth: match self.cipher {
+                CipherType::Gcm => Auth::AesGcm,
+                _ => Auth::None,
+            },
             salt: self.salt.as_slice().to_vec(),
             wrapped_keys,
         })
     }
 
+    fn apply_ctr_keystream(&self, sek: &EncryptionKey, seq_number: SeqNumber, data: &mut [u8]) {
+        let iv = self.salt.generate_strean_iv_for(seq_number);
+        let nonce = iv.as_bytes();
+        use EncryptionKey::*;
+        match sek {
+            Bytes16(key) => Aes128Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
+            Bytes24(key) => Aes192Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
+            Bytes32(key) => Aes256Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
+        };
+    }
+
+    /// Decrypt a payload in place. For GCM, `aad` is the packet's wire header
+    /// (see [`DataPacket::aad`]) and the payload must end with the 16-byte
+    /// authentication tag, which is verified and stripped.
+    /// Returns the plaintext length, or None on failure.
     pub fn decrypt(
         &self,
         sek_selection: DataEncryption,
         seq_number: SeqNumber,
-        data: &mut [u8],
+        aad: &[u8; 16],
+        data: &mut BytesMut,
     ) -> Option<usize> {
         let sek = self.get_key(sek_selection)?;
-        let iv = self.salt.generate_strean_iv_for(seq_number);
+        match self.cipher {
+            CipherType::Ctr => {
+                self.apply_ctr_keystream(sek, seq_number, data.as_mut());
+                Some(data.len())
+            }
+            CipherType::Gcm => {
+                if data.len() < GCM_TAG_SIZE {
+                    return None;
+                }
+                let tag_offset = data.len() - GCM_TAG_SIZE;
+                let tag = Tag::clone_from_slice(&data[tag_offset..]);
+                data.truncate(tag_offset);
 
-        let nonce = iv.as_bytes();
-        use EncryptionKey::*;
-        match sek {
-            Bytes16(key) => Aes128Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
-            Bytes24(key) => Aes192Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
-            Bytes32(key) => Aes256Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
-        };
-
-        Some(data.len())
+                let nonce = self.salt.generate_gcm_nonce_for(seq_number);
+                use EncryptionKey::*;
+                let result = match sek {
+                    Bytes16(key) => Aes128Gcm::new(key.into()).decrypt_in_place_detached(
+                        (&nonce).into(),
+                        aad,
+                        data.as_mut(),
+                        &tag,
+                    ),
+                    Bytes24(key) => Aes192Gcm::new(key.into()).decrypt_in_place_detached(
+                        (&nonce).into(),
+                        aad,
+                        data.as_mut(),
+                        &tag,
+                    ),
+                    Bytes32(key) => Aes256Gcm::new(key.into()).decrypt_in_place_detached(
+                        (&nonce).into(),
+                        aad,
+                        data.as_mut(),
+                        &tag,
+                    ),
+                };
+                result.ok()?;
+                Some(data.len())
+            }
+            _ => None,
+        }
     }
 
+    /// Encrypt a payload in place. For GCM, `aad` is the packet's wire header
+    /// (see [`DataPacket::aad`]) and the 16-byte authentication tag is
+    /// appended to the payload.
+    /// Returns the resulting payload length, or None on failure.
     pub fn encrypt(
         &self,
         sek_selection: DataEncryption,
         seq_number: SeqNumber,
-        data: &mut [u8],
+        aad: &[u8; 16],
+        data: &mut BytesMut,
     ) -> Option<usize> {
         let sek = self.get_key(sek_selection)?;
-        let iv = self.salt.generate_strean_iv_for(seq_number);
-
-        let nonce = iv.as_bytes();
-        use EncryptionKey::*;
-        match sek {
-            Bytes16(key) => Aes128Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
-            Bytes24(key) => Aes192Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
-            Bytes32(key) => Aes256Ctr::new(key.into(), nonce[..].into()).apply_keystream(data),
-        };
-
-        Some(data.len())
+        match self.cipher {
+            CipherType::Ctr => {
+                self.apply_ctr_keystream(sek, seq_number, data.as_mut());
+                Some(data.len())
+            }
+            CipherType::Gcm => {
+                let nonce = self.salt.generate_gcm_nonce_for(seq_number);
+                use EncryptionKey::*;
+                let tag = match sek {
+                    Bytes16(key) => Aes128Gcm::new(key.into()).encrypt_in_place_detached(
+                        (&nonce).into(),
+                        aad,
+                        data.as_mut(),
+                    ),
+                    Bytes24(key) => Aes192Gcm::new(key.into()).encrypt_in_place_detached(
+                        (&nonce).into(),
+                        aad,
+                        data.as_mut(),
+                    ),
+                    Bytes32(key) => Aes256Gcm::new(key.into()).encrypt_in_place_detached(
+                        (&nonce).into(),
+                        aad,
+                        data.as_mut(),
+                    ),
+                }
+                .ok()?;
+                data.extend_from_slice(&tag);
+                Some(data.len())
+            }
+            _ => None,
+        }
     }
 
     fn get_key(&self, active: DataEncryption) -> Option<&EncryptionKey> {
@@ -212,6 +300,7 @@ mod test {
     fn wrap_keys() {
         let salt = b"\x00\x00\x00\x00\x00\x00\x00\x00\x85\x2c\x3c\xcd\x02\x65\x1a\x22";
         let stream_encryption = StreamEncryptionKeys {
+            cipher: CipherType::Ctr,
             salt: Salt::try_from(salt).unwrap(),
             odd_key: None,
             even_key: EncryptionKey::try_from(b"\r\xab\xc8n/2\xb4\xa7\xb9\xbb\xa2\xf31*\xe4\"")
@@ -246,6 +335,86 @@ mod test {
     }
 
     #[test]
+    fn gcm_round_trip() {
+        let keys = StreamEncryptionKeys::new_random(KeySize::AES256, CipherType::Gcm);
+        let seq = SeqNumber(1234);
+        let aad = [7u8; 16];
+        let plaintext = b"a most secret message";
+
+        let mut data = BytesMut::from(&plaintext[..]);
+        let encrypted_len = keys
+            .encrypt(DataEncryption::Even, seq, &aad, &mut data)
+            .unwrap();
+        assert_eq!(encrypted_len, plaintext.len() + GCM_TAG_SIZE);
+        assert_ne!(&data[..plaintext.len()], &plaintext[..]);
+
+        let decrypted_len = keys
+            .decrypt(DataEncryption::Even, seq, &aad, &mut data)
+            .unwrap();
+        assert_eq!(decrypted_len, plaintext.len());
+        assert_eq!(&data[..], &plaintext[..]);
+    }
+
+    #[test]
+    fn gcm_rejects_tampering() {
+        let keys = StreamEncryptionKeys::new_random(KeySize::AES128, CipherType::Gcm);
+        let seq = SeqNumber(42);
+        let aad = [1u8; 16];
+
+        let encrypt = |aad: &[u8; 16]| {
+            let mut data = BytesMut::from(&b"hello"[..]);
+            keys.encrypt(DataEncryption::Even, seq, aad, &mut data)
+                .unwrap();
+            data
+        };
+
+        // tampered ciphertext
+        let mut data = encrypt(&aad);
+        data[0] ^= 0xff;
+        assert_eq!(
+            keys.decrypt(DataEncryption::Even, seq, &aad, &mut data),
+            None
+        );
+
+        // tampered tag
+        let mut data = encrypt(&aad);
+        let last = data.len() - 1;
+        data[last] ^= 0xff;
+        assert_eq!(
+            keys.decrypt(DataEncryption::Even, seq, &aad, &mut data),
+            None
+        );
+
+        // tampered header (AAD)
+        let mut data = encrypt(&aad);
+        let other_aad = [2u8; 16];
+        assert_eq!(
+            keys.decrypt(DataEncryption::Even, seq, &other_aad, &mut data),
+            None
+        );
+
+        // truncated payload (shorter than the tag)
+        let mut data = BytesMut::from(&b"short"[..]);
+        assert_eq!(
+            keys.decrypt(DataEncryption::Even, seq, &aad, &mut data),
+            None
+        );
+    }
+
+    #[test]
+    fn gcm_keying_material_round_trip() {
+        // keying material for a GCM stream declares cipher=4/auth=1 and
+        // survives wrap/unwrap with the cipher preserved
+        let keys = StreamEncryptionKeys::new_random(KeySize::AES128, CipherType::Gcm);
+        let km = keys.wrap_with(&key_settings()).unwrap();
+        assert_eq!(km.cipher, CipherType::Gcm);
+        assert_eq!(km.auth, Auth::AesGcm);
+
+        let unwrapped = StreamEncryptionKeys::unwrap_from(&key_settings(), &km).unwrap();
+        assert_eq!(unwrapped, keys);
+    }
+
+    #[test]
     fn bad_password() {
         let key_settings = &KeySettings {
             key_size: KeySize::AES128,
@@ -271,6 +440,7 @@ mod test {
     fn wrap_key2() {
         let salt = b"\x00\x00\x00\x00\x00\x00\x00\x00n\xd5+\x196\nq8";
         let stream_encryption = StreamEncryptionKeys {
+            cipher: CipherType::Ctr,
             salt: Salt::try_from(salt).unwrap(),
             odd_key: EncryptionKey::try_from(b"\r\xab\xc8n/2\xb4\xa7\xb9\xbb\xa2\xf31*\xe4\"").ok(),
             even_key: None,

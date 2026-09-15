@@ -10,10 +10,14 @@ pub struct SrtVersion {
 }
 
 impl SrtVersion {
+    /// The protocol feature level advertised in the handshake. Peers key
+    /// wire-format decisions on this: in particular, libsrt >= 1.5.4 speaks
+    /// a legacy (nonce-reusing) AES-GCM variant to peers reporting <= 1.5.3,
+    /// so this must be at least 1.5.4 to match the GCM format implemented here.
     pub const CURRENT: SrtVersion = SrtVersion {
         major: 1,
-        minor: 3,
-        patch: 1,
+        minor: 5,
+        patch: 4,
     };
 
     /// Create a new SRT version

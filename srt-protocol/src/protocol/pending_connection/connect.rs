@@ -293,6 +293,7 @@ mod test {
                 local_sockid: TEST_SOCKID,
                 key_settings: None,
                 key_negotiation: Default::default(),
+                crypto_mode: Default::default(),
                 key_refresh: Default::default(),
                 send_latency: Duration::from_millis(20),
                 recv_latency: Duration::from_millis(20),

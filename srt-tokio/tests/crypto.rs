@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use srt_protocol::options::KeyNegotiation;
+use srt_protocol::options::{CryptoMode, KeyNegotiation};
 use srt_tokio::SrtSocket;
 
 use assert_matches::assert_matches;
@@ -51,6 +51,92 @@ async fn crypto_exchange() {
     test_crypto(24).await;
     sleep(Duration::from_millis(100)).await;
     test_crypto(32).await;
+}
+
+#[tokio::test]
+async fn gcm_exchange() {
+    // both sides explicitly AES-GCM
+    let sender = SrtSocket::builder()
+        .encryption(16, "password123")
+        .set(|o| o.encryption.crypto_mode = CryptoMode::Gcm)
+        .listen_on(":2010");
+
+    let recvr = SrtSocket::builder()
+        .encryption(16, "password123")
+        .set(|o| o.encryption.crypto_mode = CryptoMode::Gcm)
+        .call("127.0.0.1:2010", None);
+
+    let t = spawn(async move {
+        let mut sender = sender.await.unwrap();
+        sender
+            .send((Instant::now(), Bytes::from("Hello")))
+            .await
+            .unwrap();
+        sleep(Duration::from_secs(1)).await;
+        sender.close().await.unwrap();
+    });
+
+    let mut recvr = recvr.await.unwrap();
+    let (_, by) = recvr.try_next().await.unwrap().unwrap();
+    assert_eq!(&by[..], b"Hello");
+    recvr.close().await.unwrap();
+    t.await.unwrap();
+}
+
+#[tokio::test]
+async fn gcm_caller_auto_listener() {
+    // an Auto listener accepts whichever mode the caller requests
+    let listener = SrtSocket::builder()
+        .encryption(16, "password123")
+        .listen_on(":2011");
+
+    let caller = SrtSocket::builder()
+        .encryption(16, "password123")
+        .set(|o| o.encryption.crypto_mode = CryptoMode::Gcm)
+        .call("127.0.0.1:2011", None);
+
+    let t = spawn(async move {
+        let mut listener = listener.await.unwrap();
+        let (_, by) = listener.try_next().await.unwrap().unwrap();
+        assert_eq!(&by[..], b"Hello");
+        listener.close().await.unwrap();
+    });
+
+    let mut caller = caller.await.unwrap();
+    caller
+        .send((Instant::now(), Bytes::from("Hello")))
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(1)).await;
+    caller.close().await.unwrap();
+    t.await.unwrap();
+}
+
+#[tokio::test]
+async fn gcm_caller_ctr_listener_rejected() {
+    // a listener pinned to CTR rejects a GCM caller with the Crypto reason,
+    // regardless of enforced encryption
+    let listener = SrtSocket::builder()
+        .encryption(16, "password123")
+        .set(|o| o.encryption.crypto_mode = CryptoMode::Ctr)
+        .listen_on(":2012");
+
+    let caller = SrtSocket::builder()
+        .encryption(16, "password123")
+        .set(|o| o.encryption.crypto_mode = CryptoMode::Gcm)
+        .call("127.0.0.1:2012", None);
+
+    let listener_fut = spawn(async move {
+        listener.await.unwrap();
+    });
+
+    let res = caller.await;
+    assert_matches!(res, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+
+    assert_matches!(
+        tokio::time::timeout(Duration::from_millis(100), listener_fut).await,
+        Err(_)
+    );
 }
 
 #[tokio::test]

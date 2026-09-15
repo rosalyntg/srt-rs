@@ -38,11 +38,15 @@ impl Decryption {
                 Err(UnexpectedEncryptedPacket(packet))
             }
             (selected_sek, Some((stream_keys, _))) => {
+                // the AAD is the header as received (key flags included),
+                // so it must be computed before clearing the encryption flags
+                let aad = packet.aad();
+
                 // this requires an extra copy here...maybe DataPacket should have a BytesMut in it instead...
                 let mut data = BytesMut::with_capacity(packet.payload.len());
                 data.extend_from_slice(&packet.payload[..]);
                 let bytes = stream_keys
-                    .decrypt(selected_sek, packet.seq_number, &mut data)
+                    .decrypt(selected_sek, packet.seq_number, &aad, &mut data)
                     .ok_or(DecryptionFailure)?;
                 packet.encryption = DataEncryption::None;
                 packet.payload = data.freeze();
@@ -78,13 +82,17 @@ struct EncryptionState {
 
 impl EncryptionState {
     fn try_encrypt_packet(&mut self, mut packet: DataPacket) -> Option<(usize, DataPacket)> {
-        // this requires an extra copy here...maybe DataPacket should have a BytesMut in it instead...
-        let mut data = BytesMut::with_capacity(packet.payload.len());
-        data.extend_from_slice(&packet.payload[..]);
-        let bytes = self
-            .stream_keys
-            .encrypt(self.active_sek, packet.seq_number, &mut data)?;
+        // the key flags are part of the authenticated header (AAD), so they
+        // must be set before encryption
         packet.encryption = self.active_sek;
+        let aad = packet.aad();
+
+        // this requires an extra copy here...maybe DataPacket should have a BytesMut in it instead...
+        let mut data = BytesMut::with_capacity(packet.payload.len() + stream::GCM_TAG_SIZE);
+        data.extend_from_slice(&packet.payload[..]);
+        let bytes =
+            self.stream_keys
+                .encrypt(self.active_sek, packet.seq_number, &aad, &mut data)?;
         packet.payload = data.freeze();
         Some((bytes, packet))
     }
@@ -196,7 +204,7 @@ mod tests {
     }
 
     fn new_settings() -> CipherSettings {
-        CipherSettings::new_random(&key_settings(), &Default::default())
+        CipherSettings::new_random(&key_settings(), &Default::default(), CipherType::Ctr)
     }
 
     fn data_packet(encryption: DataEncryption, payload: &str) -> DataPacket {

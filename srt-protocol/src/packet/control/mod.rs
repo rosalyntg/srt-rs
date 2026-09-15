@@ -288,6 +288,7 @@ pub enum CoreRejectReason {
     Filter = 1014,
     Group = 1015,
     Timeout = 1016,
+    Crypto = 1017,
 }
 
 #[non_exhaustive]
@@ -1212,6 +1213,7 @@ impl TryFrom<i32> for CoreRejectReason {
             1014 => Filter,
             1015 => Group,
             1016 => Timeout,
+            1017 => Crypto,
             other => return Err(other),
         })
     }
@@ -1244,6 +1246,7 @@ impl Display for CoreRejectReason {
             CoreRejectReason::Filter => write!(f, "incompatible packet filter"),
             CoreRejectReason::Group => write!(f, "incompatible group"),
             CoreRejectReason::Timeout => write!(f, "connection timeout"),
+            CoreRejectReason::Crypto => write!(f, "incompatible cryptographic mode"),
         }
     }
 }

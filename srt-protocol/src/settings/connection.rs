@@ -11,6 +11,7 @@ pub struct ConnInitSettings {
     pub local_sockid: SocketId,
     pub key_settings: Option<KeySettings>,
     pub key_negotiation: options::KeyNegotiation,
+    pub crypto_mode: options::CryptoMode,
     pub key_refresh: KeyMaterialRefreshSettings,
     pub send_latency: Duration,
     pub recv_latency: Duration,
@@ -55,6 +56,7 @@ impl From<options::SocketOptions> for ConnInitSettings {
                     passphrase,
                 }),
             key_negotiation: options.encryption.key_negotiation,
+            crypto_mode: options.encryption.crypto_mode,
             key_refresh: KeyMaterialRefreshSettings::new(
                 options.encryption.km_refresh.period.into(),
                 options.encryption.km_refresh.pre_announcement_period.into(),

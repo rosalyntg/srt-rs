@@ -76,7 +76,29 @@ pub struct Encryption {
     /// passphrase.
     pub passphrase: Option<Passphrase>,
 
+    /// SRTO_CRYPTOMODE
+    /// Selects the cryptographic mode: AES-CTR (confidentiality only, the
+    /// classic SRT mode) or AES-GCM (authenticated encryption, libsrt 1.5.2+).
+    ///
+    /// Auto is equivalent to Ctr for a caller or rendezvous socket; on a
+    /// listener it accepts whichever mode the caller's key material declares.
+    /// A mode mismatch rejects the connection with the Crypto reject reason,
+    /// regardless of SRTO_ENFORCEDENCRYPTION.
+    pub crypto_mode: CryptoMode,
+
     pub km_refresh: KeyMaterialRefresh,
+}
+
+/// SRTO_CRYPTOMODE values
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub enum CryptoMode {
+    /// 0: CTR for caller/rendezvous; a listener accepts the caller's mode
+    #[default]
+    Auto,
+    /// 1: AES-CTR
+    Ctr,
+    /// 2: AES-GCM
+    Gcm,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -61,6 +61,28 @@ impl Salt {
         StreamInitializationVector(out)
     }
 
+    pub fn generate_gcm_nonce_for(&self, seq_number: SeqNumber) -> [u8; 12] {
+        /* HaiCrypt-TP GCM mode IV (96-bit), SRT 1.5.4+:
+         *    0   1   2   3   4   5   6   7   8   9   10  11
+         * +---+---+---+---+---+---+---+---+---+---+---+---+
+         * |                   0s          |      pki      |
+         * +---+---+---+---+---+---+---+---+---+---+---+---+
+         *                        XOR
+         * |                     nonce                     |
+         *
+         * pki   (32-bit): packet index (sequence number), big endian
+         * nonce (96-bit): first 12 bytes of salt
+         */
+        let mut out = [0; 12];
+        out.copy_from_slice(&self.0[..12]);
+
+        for (i, b) in seq_number.0.to_be_bytes().iter().enumerate() {
+            out[i + 8] ^= *b;
+        }
+
+        out
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
