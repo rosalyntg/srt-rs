@@ -122,6 +122,11 @@ impl SrtSocket {
     pub fn statistics(&mut self) -> &mut (impl Stream<Item = SocketStatistics> + Clone) {
         &mut self.statistics_receiver
     }
+
+    /// The most recent statistics snapshot, without waiting for the next update
+    pub fn statistics_snapshot(&self) -> SocketStatistics {
+        self.statistics_receiver.latest()
+    }
 }
 
 impl Stream for SrtSocket {

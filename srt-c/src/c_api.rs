@@ -144,6 +144,7 @@ pub enum SRT_SOCKOPT {
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub struct SRT_TRACEBSTATS {
     // global measurements
     msTimeStamp: i64,        // time since the UDT entity is started, in milliseconds
@@ -840,11 +841,49 @@ pub extern "C" fn srt_recvmsg(sock: SRTSOCKET, buf: *mut c_char, len: c_int) -> 
 
 #[no_mangle]
 pub extern "C" fn srt_bstats(
-    _sock: SRTSOCKET,
-    _perf: &mut SRT_TRACEBSTATS,
-    _clear: c_int,
+    sock: SRTSOCKET,
+    perf: &mut SRT_TRACEBSTATS,
+    _clear: c_int, // interval statistics are not tracked, so there is nothing to clear
 ) -> c_int {
-    todo!()
+    let sock = match get_sock(sock) {
+        None => return set_error(SRT_EINVSOCK.into()),
+        Some(sock) => sock,
+    };
+    let stats = {
+        let l = sock.lock().unwrap();
+        match &*l {
+            SocketData::Established(socket, _) => socket.statistics_snapshot(),
+            _ => return set_error(SRT_ENOCONN.into()),
+        }
+    };
+
+    *perf = SRT_TRACEBSTATS::default();
+
+    perf.msTimeStamp = stats.elapsed_time.as_millis() as i64;
+    perf.pktSentTotal = stats.tx_data as i64;
+    perf.pktRecvTotal = stats.rx_data as i64;
+    perf.pktSndLossTotal = stats.tx_loss_data as c_int;
+    perf.pktRcvLossTotal = stats.rx_loss_data as c_int;
+    perf.pktRetransTotal = stats.tx_retransmit_data as c_int;
+    perf.pktSentACKTotal = stats.tx_ack as c_int;
+    perf.pktRecvACKTotal = stats.rx_ack as c_int;
+    perf.pktSentNAKTotal = stats.tx_nak as c_int;
+    perf.pktRecvNAKTotal = stats.rx_nak as c_int;
+    perf.pktSndDropTotal = stats.tx_dropped_data as c_int;
+    perf.pktRcvDropTotal = stats.rx_dropped_data as c_int;
+    perf.pktRcvUndecryptTotal = stats.rx_decrypt_errors as c_int;
+    perf.byteSentTotal = stats.tx_bytes;
+    perf.byteRecvTotal = stats.rx_bytes;
+    perf.byteSndDropTotal = stats.tx_dropped_bytes;
+    perf.byteRcvDropTotal = stats.rx_dropped_bytes;
+    perf.byteRcvUndecryptTotal = stats.rx_decrypt_error_bytes;
+
+    perf.usPktSndPeriod = stats.tx_snd_period.as_secs_f64() * 1e6;
+    perf.pktFlowWindow = stats.tx_flow_window as c_int;
+    perf.pktFlightSize = stats.tx_unacknowledged_data as c_int;
+    perf.msRTT = stats.tx_average_rtt.as_secs_f64() * 1e3;
+
+    SRT_SUCCESS
 }
 
 pub fn insert_socket(data: SocketData) -> CSrtSocket {

@@ -215,6 +215,15 @@ impl AutomaticRepeatRequestAlgorithm {
             .reset(self.receive_buffer.next_ack_dsn());
     }
 
+    pub fn rtt(&self) -> &Rtt {
+        &self.rtt
+    }
+
+    /// Receiver-side link capacity estimate from packet-pair probes, in packets/s
+    pub fn link_capacity(&self) -> Option<u32> {
+        self.link_capacity_estimate.calculate()
+    }
+
     pub fn synchronize_clock(
         &mut self,
         now: Instant,
