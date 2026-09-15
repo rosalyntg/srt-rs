@@ -152,6 +152,7 @@ impl fmt::Debug for KeyingMaterialMessage {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Auth {
     None = 0,
+    AesGcm = 1,
 }
 
 impl TryFrom<u8> for Auth {
@@ -159,6 +160,7 @@ impl TryFrom<u8> for Auth {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(Auth::None),
+            1 => Ok(Auth::AesGcm),
             e => Err(PacketParseError::BadAuth(e)),
         }
     }
@@ -215,6 +217,7 @@ pub enum CipherType {
     Ecb = 1,
     Ctr = 2,
     Cbc = 3,
+    Gcm = 4,
 }
 
 /// The SRT handshake object
@@ -545,6 +548,15 @@ impl KeyingMaterialMessage {
 
         let cipher = CipherType::try_from(buf.get_u8())?;
         let auth = Auth::try_from(buf.get_u8())?;
+        // the cipher and auth fields must pair up: GCM is the only
+        // authenticated mode, and it must declare its auth
+        match (cipher, auth) {
+            (CipherType::Gcm, Auth::AesGcm) => {}
+            (CipherType::Gcm, _) | (_, Auth::AesGcm) => {
+                return Err(PacketParseError::BadAuth(auth as u8))
+            }
+            _ => {}
+        }
         let se = StreamEncapsulation::try_from(buf.get_u8())?;
         if se != StreamEncapsulation::Srt {
             return Err(PacketParseError::StreamEncapsulationNotSrt);
@@ -684,6 +696,7 @@ impl TryFrom<u8> for CipherType {
             1 => Ok(CipherType::Ecb),
             2 => Ok(CipherType::Ctr),
             3 => Ok(CipherType::Cbc),
+            4 => Ok(CipherType::Gcm),
             e => Err(PacketParseError::BadCipherKind(e)),
         }
     }

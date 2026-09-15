@@ -333,6 +333,87 @@ async fn stransmit_decrypt() -> Result<(), Error> {
     Ok(())
 }
 
+// requires srt-live-transmit built with -DENABLE_AEAD_API_PREVIEW=ON
+// (not enabled in most distribution builds); run with --ignored
+#[tokio::test]
+#[ignore]
+async fn stransmit_gcm_encrypt() -> Result<(), Error> {
+    let _ = pretty_env_logger::try_init();
+
+    const PACKETS: u32 = 1_000;
+
+    let mut child = allow_not_found!(Command::new("srt-live-transmit")
+        .arg("udp://:2685")
+        .arg("srt://:2686?passphrase=password123&pbkeylen=16&cryptomode=2")
+        .arg("-a:no")
+        .arg("-loglevel:debug")
+        .spawn());
+
+    let recvr_fut = async move {
+        let recv = SrtSocket::builder()
+            .encryption(16, "password123")
+            .set(|o| o.encryption.crypto_mode = srt_protocol::options::CryptoMode::Gcm)
+            .call("127.0.0.1:2686", None)
+            .await
+            .unwrap();
+
+        try_join(
+            receiver(PACKETS, recv.map(|f| f.unwrap().1)),
+            udp_sender(PACKETS, 2685),
+        )
+        .await
+        .unwrap();
+    };
+
+    recvr_fut.await;
+    child.wait().unwrap();
+
+    Ok(())
+}
+
+// requires srt-live-transmit built with -DENABLE_AEAD_API_PREVIEW=ON
+#[tokio::test]
+#[ignore]
+async fn stransmit_gcm_decrypt() -> Result<(), Error> {
+    let _ = pretty_env_logger::try_init();
+
+    const PACKETS: u32 = 1_000;
+
+    let sender_fut = async move {
+        let mut snd = SrtSocket::builder()
+            .encryption(16, "password123")
+            .set(|o| o.encryption.crypto_mode = srt_protocol::options::CryptoMode::Gcm)
+            .listen_on(2911)
+            .await
+            .unwrap();
+
+        snd.send_all(
+            &mut counting_stream(PACKETS, Duration::from_millis(1))
+                .map(|b| Ok((Instant::now(), b))),
+        )
+        .await
+        .unwrap();
+        info!("Send finished!");
+        snd.close().await.unwrap();
+        info!("Closed!");
+    };
+
+    let mut child = allow_not_found!(Command::new("srt-live-transmit")
+        .arg("srt://127.0.0.1:2911?passphrase=password123&pbkeylen=16&cryptomode=2")
+        .arg("udp://127.0.0.1:2912")
+        .arg("-a:no")
+        .arg("-loglevel:debug")
+        .spawn());
+
+    join!(sender_fut, async {
+        udp_recvr(PACKETS, 2912).await.unwrap()
+    });
+    info!("Futures finished!");
+    child.wait().unwrap();
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn stransmit_encrypt_rekey() -> Result<(), Error> {
     let _ = pretty_env_logger::try_init();

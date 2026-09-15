@@ -2,7 +2,7 @@ use std::fmt::{self, Debug, Display, Formatter};
 
 pub use crate::{
     options::{KeySize, Passphrase},
-    packet::{DataEncryption, KeyingMaterialMessage},
+    packet::{CipherType, DataEncryption, KeyingMaterialMessage},
     protocol::encryption::{
         key::WrapInitializationVector,
         key::{EncryptionKey, Salt},
@@ -103,11 +103,15 @@ pub struct CipherSettings {
 }
 
 impl CipherSettings {
-    pub fn new_random(key_settings: &KeySettings, km_refresh: &KeyMaterialRefreshSettings) -> Self {
+    pub fn new_random(
+        key_settings: &KeySettings,
+        km_refresh: &KeyMaterialRefreshSettings,
+        cipher: CipherType,
+    ) -> Self {
         Self {
             key_settings: key_settings.clone(),
             key_refresh: km_refresh.clone(),
-            stream_keys: StreamEncryptionKeys::new_random(key_settings.key_size),
+            stream_keys: StreamEncryptionKeys::new_random(key_settings.key_size, cipher),
         }
     }
 

@@ -143,6 +143,26 @@ impl DataPacket {
         // 20 bytes IPv4 + 8 bytes of UDP + 16 bytes SRT header.
         Self::HEADER_SIZE + self.payload.len()
     }
+
+    /// The 16 wire-format header bytes, as authenticated by AES-GCM (the AAD).
+    /// The retransmitted bit is forced to zero: it changes on retransmission,
+    /// so it is excluded from the authentication tag on both sides.
+    pub fn aad(&self) -> [u8; 16] {
+        let mut aad = [0; 16];
+        aad[0..4].copy_from_slice(&self.seq_number.as_raw().to_be_bytes());
+        aad[4..8].copy_from_slice(
+            &(self.message_number.as_raw()
+                | ((u32::from(
+                    self.message_loc.bits()
+                        | (self.in_order_delivery as u8) << 5
+                        | self.encryption as u8,
+                )) << 24))
+                .to_be_bytes(),
+        );
+        aad[8..12].copy_from_slice(&self.timestamp.as_micros().to_be_bytes());
+        aad[12..16].copy_from_slice(&self.dest_sockid.0.to_be_bytes());
+        aad
+    }
 }
 
 impl TryFrom<u8> for DataEncryption {

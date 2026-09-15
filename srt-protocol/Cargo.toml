@@ -28,6 +28,7 @@ take-until = "0.2.0"
 thiserror = "1.0.30"
 url = "2.3.1" # https://github.com/servo/rust-url/issues/581
 aes = "0.8"
+aes-gcm = "0.10"
 ctr = "0.9"
 
 [dependencies.log]

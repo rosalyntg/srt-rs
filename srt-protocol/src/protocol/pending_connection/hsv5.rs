@@ -83,6 +83,20 @@ pub fn gen_access_control_response(
     let cipher = match (&settings.key_settings, &incoming.ext_km) {
         // ok, both sides have crypto
         (Some(key_settings), Some(SrtControlPacket::KeyRefreshRequest(km))) => {
+            // crypto-mode negotiation: Auto accepts whichever mode the
+            // initiator's key material declares; a fixed mode must match.
+            // A mismatch rejects regardless of SRTO_ENFORCEDENCRYPTION.
+            let mode_ok = match (settings.crypto_mode, km.cipher) {
+                (CryptoMode::Auto, _) => true,
+                (CryptoMode::Ctr, cipher) => cipher != CipherType::Gcm,
+                (CryptoMode::Gcm, cipher) => cipher == CipherType::Gcm,
+            };
+            if !mode_ok {
+                return GenHsv5Result::Reject(ConnectionReject::Rejecting(
+                    CoreRejectReason::Crypto.into(),
+                ));
+            }
+
             let key_size_mismatch = incoming.key_size != KeySize::Unspecified
                 && key_settings.key_size != KeySize::Unspecified
                 && key_settings.key_size != incoming.key_size;
@@ -199,7 +213,13 @@ pub fn start_hsv5_initiation(
     // }
 
     let (cipher, ext_km) = if let Some(ks) = &settings.key_settings {
-        let cipher = CipherSettings::new_random(ks, &settings.key_refresh);
+        // Auto resolves to CTR for an initiator (caller/rendezvous), matching
+        // the reference implementation
+        let cipher_kind = match settings.crypto_mode {
+            CryptoMode::Gcm => CipherType::Gcm,
+            CryptoMode::Auto | CryptoMode::Ctr => CipherType::Ctr,
+        };
+        let cipher = CipherSettings::new_random(ks, &settings.key_refresh, cipher_kind);
         let keying_material = cipher
             .wrap_keying_material()
             .map(SrtControlPacket::KeyRefreshRequest);
@@ -315,13 +335,17 @@ mod tests {
         }
     }
 
-    fn kmreq(key_settings: &KeySettings) -> SrtControlPacket {
+    fn kmreq_with(key_settings: &KeySettings, cipher: CipherType) -> SrtControlPacket {
         let key_refresh = ConnInitSettings::default().key_refresh;
         SrtControlPacket::KeyRefreshRequest(
-            CipherSettings::new_random(key_settings, &key_refresh)
+            CipherSettings::new_random(key_settings, &key_refresh, cipher)
                 .wrap_keying_material()
                 .unwrap(),
         )
+    }
+
+    fn kmreq(key_settings: &KeySettings) -> SrtControlPacket {
+        kmreq_with(key_settings, CipherType::Ctr)
     }
 
     fn conclusion(incoming: HsV5Info) -> HandshakeControlInfo {
@@ -577,6 +601,92 @@ mod tests {
             &mut settings,
             incoming(KeySize::AES128, Some(kmreq(&peer_key_settings))),
         ));
+    }
+
+    // crypto-mode (AES-CTR vs AES-GCM) negotiation
+
+    fn respond_with_mode(mode: CryptoMode, km_cipher: CipherType) -> GenHsv5Result {
+        let key_settings = test_key_settings(KeySize::AES128);
+        let mut settings = ConnInitSettings {
+            key_settings: Some(key_settings.clone()),
+            crypto_mode: mode,
+            ..Default::default()
+        };
+        respond(
+            &mut settings,
+            incoming(KeySize::AES128, Some(kmreq_with(&key_settings, km_cipher))),
+        )
+    }
+
+    fn assert_accepts_with_cipher(result: GenHsv5Result, expected: CipherType) {
+        match result {
+            GenHsv5Result::Accept(info, connection) => {
+                assert_eq!(
+                    connection.cipher.as_ref().unwrap().stream_keys.cipher(),
+                    expected
+                );
+                match info {
+                    HandshakeVsInfo::V5(HsV5Info {
+                        ext_km: Some(SrtControlPacket::KeyRefreshResponse(km)),
+                        ..
+                    }) => assert_eq!(km.cipher, expected),
+                    i => panic!("expected a key material response, got {i:?}"),
+                }
+            }
+            r => panic!("expected accept, got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_mode_accepts_either_cipher() {
+        assert_accepts_with_cipher(
+            respond_with_mode(CryptoMode::Auto, CipherType::Ctr),
+            CipherType::Ctr,
+        );
+        assert_accepts_with_cipher(
+            respond_with_mode(CryptoMode::Auto, CipherType::Gcm),
+            CipherType::Gcm,
+        );
+        assert_accepts_with_cipher(
+            respond_with_mode(CryptoMode::Ctr, CipherType::Ctr),
+            CipherType::Ctr,
+        );
+        assert_accepts_with_cipher(
+            respond_with_mode(CryptoMode::Gcm, CipherType::Gcm),
+            CipherType::Gcm,
+        );
+    }
+
+    #[test]
+    fn crypto_mode_mismatch_rejects() {
+        assert_rejects_with(
+            respond_with_mode(CryptoMode::Ctr, CipherType::Gcm),
+            CoreRejectReason::Crypto,
+        );
+        assert_rejects_with(
+            respond_with_mode(CryptoMode::Gcm, CipherType::Ctr),
+            CoreRejectReason::Crypto,
+        );
+    }
+
+    #[test]
+    fn initiator_advertises_gcm() {
+        let settings = ConnInitSettings {
+            key_settings: Some(test_key_settings(KeySize::AES128)),
+            crypto_mode: CryptoMode::Gcm,
+            ..Default::default()
+        };
+        let (info, _) = start_hsv5_initiation(settings, None, Instant::now());
+        match info {
+            HandshakeVsInfo::V5(HsV5Info {
+                ext_km: Some(SrtControlPacket::KeyRefreshRequest(km)),
+                ..
+            }) => {
+                assert_eq!(km.cipher, CipherType::Gcm);
+                assert_eq!(km.auth, Auth::AesGcm);
+            }
+            i => panic!("expected a key material request, got {i:?}"),
+        }
     }
 
     // capability-flag negotiation

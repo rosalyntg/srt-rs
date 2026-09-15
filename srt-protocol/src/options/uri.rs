@@ -166,6 +166,19 @@ impl SrtUri {
                         .map_err(|e| SrtUriError::InvalidIntParameter("port", e.to_string()))?;
                     socket.connect.local.set_port(value);
                 }
+                "cryptomode" => {
+                    socket.encryption.crypto_mode = match value.as_ref() {
+                        "0" => CryptoMode::Auto,
+                        "1" => CryptoMode::Ctr,
+                        "2" => CryptoMode::Gcm,
+                        _ => {
+                            return Err(SrtUriError::InvalidIntParameter(
+                                "cryptomode",
+                                value.to_string(),
+                            ))
+                        }
+                    };
+                }
                 "conntimeo" => {
                     let value = Self::parse_int_param("conntimeo", value)?;
                     socket.connect.timeout = Duration::from_millis(value);
