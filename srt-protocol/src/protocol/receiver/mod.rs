@@ -111,7 +111,9 @@ impl<'a> ReceiverContext<'a> {
     }
 
     pub fn synchronize_clock(&mut self, now: Instant, ts: TimeStamp) {
-        if let Some(_adjustment) = self.receiver.arq.synchronize_clock(now, ts) {
+        if let Some(adjustment) = self.receiver.arq.synchronize_clock(now, ts) {
+            self.stats.rx_clock_drift_mean = i64::from(adjustment.mean.as_micros());
+            self.stats.rx_clock_drift_stddev = i64::from(adjustment.stddev.as_micros());
             //self.debug("clock sync", now, &adjustment);
             self.stats.rx_clock_adjustments += 1;
         }
@@ -148,6 +150,10 @@ impl<'a> ReceiverContext<'a> {
                 use DataPacketAction::*;
                 match action {
                     ReceivedWithLoss(loss_list) => {
+                        // newly detected losses (pktRcvLossTotal); periodic NAK
+                        // re-reports intentionally do not count
+                        self.stats.rx_loss_data +=
+                            u64::try_from(loss_list.iter_decompressed().count()).unwrap();
                         self.output.send_control(now, Nak(loss_list));
                     }
                     ReceivedWithLightAck { light_ack, .. } => {

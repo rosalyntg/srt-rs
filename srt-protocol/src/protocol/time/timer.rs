@@ -59,7 +59,7 @@ impl Timer {
         }
     }
 
-    pub fn period(&mut self) -> Duration {
+    pub fn period(&self) -> Duration {
         self.period
     }
 

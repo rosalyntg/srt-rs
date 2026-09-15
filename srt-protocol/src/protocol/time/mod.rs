@@ -117,6 +117,10 @@ impl Timers {
         self.snd.set_period(period)
     }
 
+    pub fn snd_period(&self) -> Duration {
+        self.snd.period()
+    }
+
     pub fn update_rtt(&mut self, rtt: &Rtt) {
         let (ack, nak, exp) = Self::calculate_periods(self.exp_count, rtt);
         self.full_ack.set_period(ack);

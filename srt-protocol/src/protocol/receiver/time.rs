@@ -17,8 +17,8 @@ pub struct SynchronizedRemoteClock {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct ClockAdjustment {
-    mean: TimeSpan,
-    stddev: TimeSpan,
+    pub mean: TimeSpan,
+    pub stddev: TimeSpan,
 }
 
 impl SynchronizedRemoteClock {

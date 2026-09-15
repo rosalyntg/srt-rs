@@ -16,7 +16,7 @@ use crate::{
     protocol::{
         encryption::Encryption,
         output::Output,
-        time::{TimeBase, Timers},
+        time::{Rtt, TimeBase, Timers},
     },
     statistics::SocketStatistics,
 };
@@ -63,6 +63,18 @@ impl Sender {
 
     pub fn tx_buffered_bytes(&self) -> u64 {
         u64::try_from(self.send_buffer.len_bytes()).unwrap()
+    }
+
+    pub fn rtt(&self) -> &Rtt {
+        self.send_buffer.rtt()
+    }
+
+    pub fn flow_window(&self) -> u64 {
+        self.send_buffer.flow_window()
+    }
+
+    pub fn flight_size(&self) -> u64 {
+        self.send_buffer.flight_size()
     }
 }
 
@@ -128,6 +140,12 @@ impl<'a> SenderContext<'a> {
         self.stats.rx_ack += 1;
         if matches!(ack, Acknowledgement::Lite(_)) {
             self.stats.rx_light_ack += 1;
+        }
+        if let Acknowledgement::Full(_, statistics, _) = &ack {
+            // the receiver reports its link capacity estimate (packets/s)
+            if let Some(capacity) = statistics.estimated_link_capacity {
+                self.stats.tx_bandwidth = u64::from(capacity);
+            }
         }
 
         match self.sender.send_buffer.update_largest_acked_seq_number(

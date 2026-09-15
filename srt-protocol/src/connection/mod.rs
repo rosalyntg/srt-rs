@@ -180,7 +180,16 @@ impl DuplexConnection {
         self.stats.tx_buffered_data = self.sender.tx_buffered_packets();
         self.stats.tx_buffered_bytes = self.sender.tx_buffered_bytes();
 
+        self.stats.tx_average_rtt = self.sender.rtt().mean_as_duration();
+        self.stats.tx_flow_window = self.sender.flow_window();
+        self.stats.tx_unacknowledged_data = self.sender.flight_size();
+        self.stats.tx_snd_period = self.timers.snd_period();
+
         self.stats.rx_acknowledged_time = self.receiver.rx_acknowledged_time();
+        self.stats.rx_average_rtt = self.receiver.arq.rtt().mean_as_duration();
+        if let Some(capacity) = self.receiver.arq.link_capacity() {
+            self.stats.rx_bandwidth = u64::from(capacity);
+        }
     }
 
     pub fn next_packet(&mut self, now: Instant) -> Option<(Packet, SocketAddr)> {
@@ -727,6 +736,65 @@ mod duplex_connection {
             }
         }
         naks
+    }
+
+    #[test]
+    fn sender_statistics_gauges_are_populated() {
+        let start = Instant::now();
+        let mut connection = DuplexConnection::new(new_connection(start));
+
+        let mut now = start;
+        let _ = connection.handle_input(now, Input::Data(Some((now, Bytes::from("hello")))));
+        let _ = connection.handle_input(now, Input::Data(Some((now, Bytes::from("hello")))));
+        let _ = connection.handle_input(now, Input::Data(None));
+
+        // send both packets
+        now += SND;
+        assert_matches!(
+            connection.handle_input(now, Input::Timer),
+            SendPacket((Data(_), _))
+        );
+        now += SND;
+        assert_matches!(
+            connection.handle_input(now, Input::Timer),
+            SendPacket((Data(_), _))
+        );
+
+        connection.update_statistics(now);
+        let stats = connection.statistics();
+        assert_eq!(stats.tx_flow_window, 8192);
+        assert_eq!(stats.tx_unacknowledged_data, 2);
+        assert!(stats.tx_average_rtt > Duration::ZERO);
+        assert!(stats.tx_snd_period > Duration::ZERO);
+    }
+
+    #[test]
+    fn receiver_statistics_are_populated() {
+        // reuses the lossy receive scenario: packet 1 of 0..=2 is lost
+        let start = Instant::now();
+        let mut connection = DuplexConnection::new(new_connection(start));
+
+        let data = |seq: u32| {
+            Data(DataPacket {
+                seq_number: SeqNumber(seq),
+                message_loc: PacketLocation::ONLY,
+                in_order_delivery: false,
+                encryption: DataEncryption::None,
+                retransmitted: false,
+                message_number: MsgNumber(seq),
+                timestamp: TimeStamp::MIN,
+                dest_sockid: local_sockid(),
+                payload: Bytes::from_static(b"hello"),
+            })
+        };
+
+        let _ = connection.handle_input(start, Input::Packet(Ok((data(0), remote_addr()))));
+        let _ = connection.handle_input(start, Input::Packet(Ok((data(2), remote_addr()))));
+
+        connection.update_statistics(start);
+        let stats = connection.statistics();
+        assert_eq!(stats.rx_loss_data, 1);
+        assert!(stats.rx_average_rtt > Duration::ZERO);
     }
 
     #[test]

@@ -165,6 +165,22 @@ impl SendBuffer {
         })
     }
 
+    pub fn rtt(&self) -> &Rtt {
+        &self.rtt
+    }
+
+    /// The configured flow control window, in packets (pktFlowWindow)
+    pub fn flow_window(&self) -> u64 {
+        self.flow_window_size as u64
+    }
+
+    /// The number of packets sent but not yet acknowledged (pktFlightSize)
+    pub fn flight_size(&self) -> u64 {
+        self.front_packet()
+            .map(|front| u64::from(self.next_send - front))
+            .unwrap_or(0)
+    }
+
     pub fn add_to_loss_list(
         &mut self,
         nak: CompressedLossList,
