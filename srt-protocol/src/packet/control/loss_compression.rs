@@ -216,6 +216,34 @@ mod test {
         );
     }
 
+    mod props {
+        use proptest::prelude::*;
+
+        use super::super::*;
+
+        proptest! {
+            #[test]
+            fn compress_decompress_roundtrip(
+                base in 0..SeqNumber::MAX,
+                offsets in proptest::collection::btree_set(0u32..SeqNumber::MAX_DIFF, 1..100),
+            ) {
+                // any sorted loss list spanning less than half the sequence
+                // space must survive compression unchanged
+                let base = SeqNumber(base);
+                let seqs: Vec<SeqNumber> = offsets.iter().map(|&o| base + o).collect();
+                let compressed: Vec<u32> = compress_loss_list(seqs.iter().copied()).collect();
+                let decompressed: Vec<SeqNumber> = decompress_loss_list(compressed.into_iter()).collect();
+                prop_assert_eq!(seqs, decompressed);
+            }
+
+            #[test]
+            fn decompress_is_total(words in proptest::collection::vec(any::<u32>(), 0..20)) {
+                // arbitrary (unvalidated) input must never panic or hang
+                let _ = decompress_loss_list(words.iter().copied()).take(1 << 16).count();
+            }
+        }
+    }
+
     #[test]
     fn wrapping_range_terminates() {
         // a legitimate range that crosses the sequence number wrap point;

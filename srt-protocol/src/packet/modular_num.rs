@@ -111,6 +111,11 @@ macro_rules! modular_num_impls {
         /// Ordering sequence numbers is difficult, as they are modular
         /// How it works is if the absolute value of the difference between sequence numbers is greater than
         /// MAX_DIFF, then wrapping is assumed
+        ///
+        /// NOTE: like the reference implementation's seqcmp, this comparison is
+        /// only a consistent total order for sets of numbers that span less than
+        /// half the sequence space (MAX_DIFF); ordered collections keyed on it
+        /// rely on the protocol keeping live sequence numbers within one window
         impl ::std::cmp::Ord for $x {
             fn cmp(&self, other: &Self) -> ::std::cmp::Ordering {
                 let diff = *self - *other;
@@ -122,6 +127,11 @@ macro_rules! modular_num_impls {
                 if diff < $x::MAX_DIFF {
                     // this means self was bigger than other
                     ::std::cmp::Ordering::Greater
+                } else if diff == $x::MAX_DIFF {
+                    // at the antipode the circular comparison is ambiguous
+                    // (both differences equal MAX_DIFF); break the tie on the
+                    // raw value so that antisymmetry holds
+                    self.0.cmp(&other.0)
                 } else {
                     // this means other was greater
                     ::std::cmp::Ordering::Less
@@ -211,5 +221,65 @@ mod tests {
 
         assert_eq!(SeqNumber(812_827).cmp(&SeqNumber(812_827)), Ordering::Equal);
         assert_eq!(SeqNumber(812_827), SeqNumber(812_827));
+    }
+
+    #[test]
+    fn mod_num_cmp_antipode() {
+        // at the antipode both circular differences equal MAX_DIFF; the
+        // comparison used to return Less in both directions, breaking
+        // antisymmetry (and with it BTreeSet/BTreeMap key invariants)
+        let a = SeqNumber(0);
+        let b = SeqNumber(SeqNumber::MAX_DIFF);
+        assert_ne!(a.cmp(&b), Ordering::Equal);
+        assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+    }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn seq() -> impl Strategy<Value = SeqNumber> {
+            (0..SeqNumber::MAX).prop_map(SeqNumber)
+        }
+
+        proptest! {
+            #[test]
+            fn new_respects_invariant(n: u32) {
+                match SeqNumber::new(n) {
+                    Ok(s) => {
+                        prop_assert!(s.as_raw() < SeqNumber::MAX);
+                        prop_assert_eq!(s.as_raw(), n);
+                    }
+                    Err(_) => prop_assert!(n >= SeqNumber::MAX),
+                }
+            }
+
+            #[test]
+            fn add_sub_roundtrip(s in seq(), d in 0..SeqNumber::MAX_DIFF) {
+                prop_assert_eq!((s + d) - d, s);
+                prop_assert_eq!((s + d) - s, d);
+            }
+
+            #[test]
+            fn cmp_antisymmetric(a in seq(), b in seq()) {
+                prop_assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+            }
+
+            #[test]
+            fn cmp_transitive_within_half_window(
+                base in seq(),
+                mut offsets in proptest::collection::vec(0..SeqNumber::MAX_DIFF, 3),
+            ) {
+                // the circular comparison is only a total order for values
+                // spanning less than half the sequence space; within such a
+                // window it must agree with the offsets' linear order
+                offsets.sort_unstable();
+                let (a, b, c) = (base + offsets[0], base + offsets[1], base + offsets[2]);
+                prop_assert!(a <= b);
+                prop_assert!(b <= c);
+                prop_assert!(a <= c);
+            }
+        }
     }
 }
