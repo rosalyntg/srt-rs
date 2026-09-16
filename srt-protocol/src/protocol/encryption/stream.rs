@@ -7,6 +7,7 @@ use aes_gcm::{
 };
 use bytes::BytesMut;
 use cipher::KeyIvInit;
+use rand::RngCore;
 
 type Aes128Ctr = ctr::Ctr64BE<aes::Aes128>;
 type Aes192Ctr = ctr::Ctr64BE<aes::Aes192>;
@@ -45,12 +46,12 @@ pub struct StreamEncryptionKeys {
 }
 
 impl StreamEncryptionKeys {
-    pub fn new_random(key_size: KeySize, cipher: CipherType) -> Self {
+    pub fn new_random(key_size: KeySize, cipher: CipherType, rng: &mut impl RngCore) -> Self {
         Self {
             cipher,
-            salt: Salt::new_random(),
-            even_key: Some(EncryptionKey::new_random(key_size)),
-            odd_key: Some(EncryptionKey::new_random(key_size)),
+            salt: Salt::new_random(rng),
+            even_key: Some(EncryptionKey::new_random(key_size, rng)),
+            odd_key: Some(EncryptionKey::new_random(key_size, rng)),
         }
     }
 
@@ -62,12 +63,12 @@ impl StreamEncryptionKeys {
         &mut self,
         active_sek: DataEncryption,
         key_settings: &KeySettings,
+        rng: &mut impl RngCore,
     ) -> Option<KeyingMaterialMessage> {
         use DataEncryption::*;
-        let new_random_key = EncryptionKey::new_random;
         match active_sek {
-            Even => self.odd_key = Some(new_random_key(key_settings.key_size)),
-            Odd => self.even_key = Some(new_random_key(key_settings.key_size)),
+            Even => self.odd_key = Some(EncryptionKey::new_random(key_settings.key_size, rng)),
+            Odd => self.even_key = Some(EncryptionKey::new_random(key_settings.key_size, rng)),
             None => return Option::None,
         }
         self.wrap_with(key_settings)
@@ -296,6 +297,11 @@ mod test {
         }
     }
 
+    fn test_rng() -> impl RngCore {
+        use rand_chacha::{rand_core::SeedableRng, ChaCha12Rng};
+        ChaCha12Rng::seed_from_u64(1)
+    }
+
     #[test]
     fn wrap_keys() {
         let salt = b"\x00\x00\x00\x00\x00\x00\x00\x00\x85\x2c\x3c\xcd\x02\x65\x1a\x22";
@@ -336,7 +342,8 @@ mod test {
 
     #[test]
     fn gcm_round_trip() {
-        let keys = StreamEncryptionKeys::new_random(KeySize::AES256, CipherType::Gcm);
+        let keys =
+            StreamEncryptionKeys::new_random(KeySize::AES256, CipherType::Gcm, &mut test_rng());
         let seq = SeqNumber(1234);
         let aad = [7u8; 16];
         let plaintext = b"a most secret message";
@@ -357,7 +364,8 @@ mod test {
 
     #[test]
     fn gcm_rejects_tampering() {
-        let keys = StreamEncryptionKeys::new_random(KeySize::AES128, CipherType::Gcm);
+        let keys =
+            StreamEncryptionKeys::new_random(KeySize::AES128, CipherType::Gcm, &mut test_rng());
         let seq = SeqNumber(42);
         let aad = [1u8; 16];
 
@@ -405,7 +413,8 @@ mod test {
     fn gcm_keying_material_round_trip() {
         // keying material for a GCM stream declares cipher=4/auth=1 and
         // survives wrap/unwrap with the cipher preserved
-        let keys = StreamEncryptionKeys::new_random(KeySize::AES128, CipherType::Gcm);
+        let keys =
+            StreamEncryptionKeys::new_random(KeySize::AES128, CipherType::Gcm, &mut test_rng());
         let km = keys.wrap_with(&key_settings()).unwrap();
         assert_eq!(km.cipher, CipherType::Gcm);
         assert_eq!(km.auth, Auth::AesGcm);

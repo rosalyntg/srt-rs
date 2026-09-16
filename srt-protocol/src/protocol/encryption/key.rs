@@ -22,9 +22,9 @@ use super::wrap;
 pub struct Salt([u8; 16]);
 
 impl Salt {
-    pub fn new_random() -> Self {
+    pub fn new_random(rng: &mut impl RngCore) -> Self {
         let mut salt = [0; 16];
-        OsRng.fill_bytes(&mut salt[..]);
+        rng.fill_bytes(&mut salt[..]);
         Self(salt)
     }
 
@@ -136,18 +136,18 @@ pub enum EncryptionKey {
 }
 
 impl EncryptionKey {
-    pub fn new_random(size: KeySize) -> Self {
+    pub fn new_random(size: KeySize, rng: &mut impl RngCore) -> Self {
         use EncryptionKey::*;
-        fn new_key<const N: usize>() -> [u8; N] {
+        fn new_key<const N: usize>(rng: &mut impl RngCore) -> [u8; N] {
             let mut key = [0u8; N];
-            OsRng.fill_bytes(&mut key[..]);
+            rng.fill_bytes(&mut key[..]);
             key
         }
         match size {
-            KeySize::AES128 => Bytes16(new_key()),
-            KeySize::AES192 => Bytes24(new_key()),
-            KeySize::AES256 => Bytes32(new_key()),
-            KeySize::Unspecified => Bytes16(new_key()),
+            KeySize::AES128 => Bytes16(new_key(rng)),
+            KeySize::AES192 => Bytes24(new_key(rng)),
+            KeySize::AES256 => Bytes32(new_key(rng)),
+            KeySize::Unspecified => Bytes16(new_key(rng)),
         }
     }
 
@@ -341,7 +341,10 @@ mod test {
         assert_eq!(format!("{kek:?}"), "KeyEncryptionKey::Bytes16");
         assert_eq!(format!("{:?}", kek.deref()), "EncryptionKey::Bytes16");
 
-        assert_ne!(Salt::new_random(), Salt::new_random());
+        assert_ne!(
+            Salt::new_random(&mut rand::rngs::OsRng),
+            Salt::new_random(&mut rand::rngs::OsRng)
+        );
     }
 
     #[test]
@@ -367,6 +370,9 @@ mod test {
             "Salt(0x87647F8A2361FB1A9E692DE576985949)"
         );
 
-        assert_ne!(Salt::new_random(), Salt::new_random());
+        assert_ne!(
+            Salt::new_random(&mut rand::rngs::OsRng),
+            Salt::new_random(&mut rand::rngs::OsRng)
+        );
     }
 }

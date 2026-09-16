@@ -175,6 +175,8 @@ mod test {
 
     use rand::random;
 
+    use crate::settings::CookieSecret;
+
     use crate::options::{KeySize, PacketCount, PacketSize, SrtVersion};
 
     use super::*;
@@ -203,7 +205,11 @@ mod test {
             max_flow_size: PacketCount(256_000),
             shake_type: ShakeType::Conclusion,
             socket_id: SocketId(15),
-            syn_cookie: crate::protocol::pending_connection::cookie::gen_cookie(&conn_addr()),
+            syn_cookie: crate::protocol::pending_connection::cookie::gen_cookie(
+                &CookieSecret::from([7; 16]),
+                &conn_addr(),
+                1234,
+            ),
             peer_addr: IpAddr::from([127, 0, 0, 1]),
             info: HandshakeVsInfo::V5(HsV5Info {
                 key_size: KeySize::Unspecified,
@@ -238,7 +244,11 @@ mod test {
 
     #[test]
     fn connect() {
-        let settings = ConnInitSettings::default();
+        let settings = ConnInitSettings {
+            cookie_secret: CookieSecret::from([7; 16]),
+            clock_anchor: (Instant::now(), 1234 * 60),
+            ..Default::default()
+        };
         let local = "0.0.0.0:2000".parse().unwrap();
         let mut listener = MultiplexListener::new(Instant::now(), local, settings);
 
@@ -272,7 +282,11 @@ mod test {
 
     #[test]
     fn reject() {
-        let settings = ConnInitSettings::default();
+        let settings = ConnInitSettings {
+            cookie_secret: CookieSecret::from([7; 16]),
+            clock_anchor: (Instant::now(), 1234 * 60),
+            ..Default::default()
+        };
         let local = "127.0.0.1:2000".parse().unwrap();
         let mut listener = MultiplexListener::new(Instant::now(), local, settings);
 

@@ -6,6 +6,8 @@ use std::{
     time::Instant,
 };
 
+use rand_chacha::{rand_core::SeedableRng, ChaCha12Rng};
+
 use crate::{connection::ConnectionSettings, options::*, packet::*, settings::*};
 
 use super::{ConnectError, ConnectionReject};
@@ -79,6 +81,8 @@ pub fn gen_access_control_response(
     };
 
     // crypto
+    // fork the RNG up front: the match below borrows the settings
+    let mut rng = ChaCha12Rng::from_rng(&mut settings.rng).expect("fork rng");
     let allow_asymmetric = matches!(settings.key_negotiation, KeyNegotiation::AllowAsymmetric);
     let cipher = match (&settings.key_settings, &incoming.ext_km) {
         // ok, both sides have crypto
@@ -103,7 +107,7 @@ pub fn gen_access_control_response(
             let cipher = if key_size_mismatch {
                 None
             } else {
-                CipherSettings::new(key_settings, &settings.key_refresh, km).ok()
+                CipherSettings::new(key_settings, &settings.key_refresh, km, &mut rng).ok()
             };
             match cipher {
                 Some(cipher) => Some(cipher),
@@ -198,7 +202,7 @@ pub struct StartedInitiator {
 
 // TODO: this could check that the responder returns the same initial sequence number that we send
 pub fn start_hsv5_initiation(
-    settings: ConnInitSettings,
+    mut settings: ConnInitSettings,
     streamid: Option<String>,
     now: Instant,
 ) -> (HandshakeVsInfo, StartedInitiator) {
@@ -208,10 +212,8 @@ pub fn start_hsv5_initiation(
         .map(|key_settings| key_settings.key_size)
         .unwrap_or(KeySize::Unspecified);
 
-    // if peer_crypto_size != self_crypto_size {
-    //     unimplemented!("Unimplemted crypto mismatch!");
-    // }
-
+    // fork the RNG up front: the binding below borrows the settings
+    let mut rng = ChaCha12Rng::from_rng(&mut settings.rng).expect("fork rng");
     let (cipher, ext_km) = if let Some(ks) = &settings.key_settings {
         // Auto resolves to CTR for an initiator (caller/rendezvous), matching
         // the reference implementation
@@ -219,7 +221,7 @@ pub fn start_hsv5_initiation(
             CryptoMode::Gcm => CipherType::Gcm,
             CryptoMode::Auto | CryptoMode::Ctr => CipherType::Ctr,
         };
-        let cipher = CipherSettings::new_random(ks, &settings.key_refresh, cipher_kind);
+        let cipher = CipherSettings::new_random(ks, &settings.key_refresh, cipher_kind, &mut rng);
         let keying_material = cipher
             .wrap_keying_material()
             .map(SrtControlPacket::KeyRefreshRequest);
@@ -326,7 +328,20 @@ impl StartedInitiator {
 mod tests {
     use std::time::Duration;
 
+    use rand::RngCore;
+
     use super::*;
+
+    fn test_rng() -> impl RngCore {
+        ChaCha12Rng::seed_from_u64(1)
+    }
+
+    fn seeded_settings() -> ConnInitSettings {
+        ConnInitSettings {
+            rng: ChaCha12Rng::seed_from_u64(42),
+            ..Default::default()
+        }
+    }
 
     fn test_key_settings(key_size: KeySize) -> KeySettings {
         KeySettings {
@@ -338,7 +353,7 @@ mod tests {
     fn kmreq_with(key_settings: &KeySettings, cipher: CipherType) -> SrtControlPacket {
         let key_refresh = ConnInitSettings::default().key_refresh;
         SrtControlPacket::KeyRefreshRequest(
-            CipherSettings::new_random(key_settings, &key_refresh, cipher)
+            CipherSettings::new_random(key_settings, &key_refresh, cipher, &mut test_rng())
                 .wrap_keying_material()
                 .unwrap(),
         )
@@ -601,6 +616,25 @@ mod tests {
             &mut settings,
             incoming(KeySize::AES128, Some(kmreq(&peer_key_settings))),
         ));
+    }
+
+    // determinism: the whole lifecycle must be a pure function of
+    // (settings, inputs, clock) so that simulations replay from a seed
+
+    #[test]
+    fn encrypted_initiation_is_deterministic() {
+        let make_settings = || ConnInitSettings {
+            local_sockid: SocketId(5),
+            key_settings: Some(test_key_settings(KeySize::AES128)),
+            ..seeded_settings()
+        };
+
+        let (info_a, _) = start_hsv5_initiation(make_settings(), None, Instant::now());
+        let (info_b, _) = start_hsv5_initiation(make_settings(), None, Instant::now());
+
+        // identical settings (seed included) must produce identical handshake
+        // contents, keying material (salt, wrapped keys) included
+        assert_eq!(info_a, info_b);
     }
 
     // crypto-mode (AES-CTR vs AES-GCM) negotiation

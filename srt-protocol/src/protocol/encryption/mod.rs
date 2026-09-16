@@ -5,6 +5,7 @@ mod wrap;
 use std::fmt::Debug;
 
 use bytes::BytesMut;
+use rand_chacha::{rand_core::SeedableRng, ChaCha12Rng};
 
 use crate::{packet::*, settings::*};
 
@@ -78,6 +79,8 @@ struct EncryptionState {
     packets_until_transmit: usize,
     packets_until_key_switch: usize,
     last_key_material: Option<KeyingMaterialMessage>,
+    // seeded from CipherSettings::refresh_seed so key refresh is replayable
+    rng: ChaCha12Rng,
 }
 
 impl EncryptionState {
@@ -103,9 +106,11 @@ impl EncryptionState {
             self.packets_until_transmit = 0;
 
             if self.last_key_material.is_none() {
-                self.last_key_material = self
-                    .stream_keys
-                    .commission_next_key(self.active_sek, &self.key_settings);
+                self.last_key_material = self.stream_keys.commission_next_key(
+                    self.active_sek,
+                    &self.key_settings,
+                    &mut self.rng,
+                );
             }
         }
     }
@@ -150,6 +155,7 @@ impl Encryption {
             packets_until_transmit: 0,
             packets_until_key_switch: settings.key_refresh.period(),
             last_key_material: None,
+            rng: ChaCha12Rng::from_seed(settings.refresh_seed),
         }))
     }
 
@@ -196,6 +202,10 @@ impl Encryption {
 mod tests {
     use super::*;
 
+    fn test_rng() -> impl rand::RngCore {
+        ChaCha12Rng::seed_from_u64(1)
+    }
+
     fn key_settings() -> KeySettings {
         KeySettings {
             key_size: KeySize::AES192,
@@ -204,7 +214,12 @@ mod tests {
     }
 
     fn new_settings() -> CipherSettings {
-        CipherSettings::new_random(&key_settings(), &Default::default(), CipherType::Ctr)
+        CipherSettings::new_random(
+            &key_settings(),
+            &Default::default(),
+            CipherType::Ctr,
+            &mut test_rng(),
+        )
     }
 
     fn data_packet(encryption: DataEncryption, payload: &str) -> DataPacket {
@@ -219,6 +234,55 @@ mod tests {
             dest_sockid: SocketId(0),
             payload: bytes::Bytes::copy_from_slice(payload.as_bytes()),
         }
+    }
+
+    // a fixed keying material message: unwrapping it yields deterministic
+    // stream keys, so any nondeterminism after this point is a leak
+    fn fixed_key_material() -> (KeySettings, KeyingMaterialMessage) {
+        let key_settings = KeySettings {
+            key_size: KeySize::AES128,
+            passphrase: "password123".into(),
+        };
+        let key_material = KeyingMaterialMessage {
+            pt: PacketType::KeyingMaterial,
+            key_flags: KeyFlags::EVEN,
+            keki: 0,
+            cipher: CipherType::Ctr,
+            auth: Auth::None,
+            salt: b"\x00\x00\x00\x00\x00\x00\x00\x00\x85\x2c\x3c\xcd\x02\x65\x1a\x22".to_vec(),
+            wrapped_keys: b"31ea\x11\xe8\xb0P\xfe\x99\x9f\xd5h\xc2b\xfb\x1a3\xcc\xc8\x9cNw\xca"
+                .to_vec(),
+        };
+        (key_settings, key_material)
+    }
+
+    #[test]
+    fn key_refresh_is_deterministic() {
+        // the whole lifecycle must be a pure function of (settings, inputs):
+        // two encryption states built from identical settings must announce
+        // identical refreshed key material
+        let run = || {
+            let (key_settings, key_material) = fixed_key_material();
+            let key_refresh = KeyMaterialRefreshSettings::new(4, 1).unwrap();
+            let settings =
+                CipherSettings::new(&key_settings, &key_refresh, &key_material, &mut test_rng())
+                    .unwrap();
+
+            let mut encryption = Encryption::new(Some(settings));
+            let mut announced = Vec::new();
+            for _ in 0..8 {
+                let (_, _, km) = encryption
+                    .encrypt(data_packet(DataEncryption::None, "hello"))
+                    .unwrap();
+                if let Some(km) = km {
+                    announced.push(km);
+                }
+            }
+            assert!(!announced.is_empty());
+            announced
+        };
+
+        assert_eq!(run(), run());
     }
 
     #[test]

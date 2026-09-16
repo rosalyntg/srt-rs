@@ -7,3 +7,4 @@ pub use connection::*;
 pub use encryption::*;
 
 pub use crate::packet::SocketId;
+pub use crate::protocol::pending_connection::cookie::CookieSecret;

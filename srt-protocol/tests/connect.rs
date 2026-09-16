@@ -310,6 +310,7 @@ fn do_lossy_rendezvous(seed: u64) {
                 ..ConnInitSettings::default()
             },
             a_start_seqno,
+            start,
         ),
         start,
     );
@@ -323,6 +324,7 @@ fn do_lossy_rendezvous(seed: u64) {
                 ..ConnInitSettings::default()
             },
             b_start_seqno,
+            start,
         ),
         start,
     );

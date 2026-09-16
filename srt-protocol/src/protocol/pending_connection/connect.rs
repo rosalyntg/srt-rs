@@ -212,6 +212,9 @@ mod test {
 
     use assert_matches::assert_matches;
     use rand::random;
+    use rand_chacha::rand_core::SeedableRng;
+
+    use crate::settings::CookieSecret;
 
     use crate::{
         options::{self, PacketCount, PacketSize},
@@ -295,6 +298,9 @@ mod test {
                 key_negotiation: Default::default(),
                 crypto_mode: Default::default(),
                 key_refresh: Default::default(),
+                rng: rand_chacha::ChaCha12Rng::seed_from_u64(0),
+                cookie_secret: CookieSecret::from([7; 16]),
+                clock_anchor: (Instant::now(), 0),
                 send_latency: Duration::from_millis(20),
                 recv_latency: Duration::from_millis(20),
                 bandwidth: Default::default(),
