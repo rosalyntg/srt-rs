@@ -1,11 +1,11 @@
 use std::{
-    collections::hash_map::DefaultHasher,
     fmt::{self, Debug, Formatter},
     hash::{Hash, Hasher},
     net::SocketAddr,
 };
 
 use rand::RngCore;
+use siphasher::sip::SipHasher13;
 
 /// A per-listener secret that keys SYN cookie generation, so that an
 /// off-path attacker cannot predict cookies
@@ -34,14 +34,12 @@ impl Debug for CookieSecret {
 
 /// Generate a SYN cookie: a pure function of a per-listener secret, the peer
 /// address, and the current minute (see [`ConnInitSettings::cookie_epoch_mins`]).
-/// The secret keys the hash so that an off-path attacker cannot predict
-/// cookies; the epoch rotates them every minute.
+/// The secret is the key of a keyed SipHash-1-3, so an off-path attacker
+/// cannot predict cookies; the epoch rotates them every minute.
 ///
 /// [`ConnInitSettings::cookie_epoch_mins`]: crate::settings::ConnInitSettings::cookie_epoch_mins
 pub fn gen_cookie(secret: &CookieSecret, saddr: &SocketAddr, epoch_mins: u64) -> i32 {
-    let mut hasher = DefaultHasher::new();
-    // DefaultHasher has a fixed key, so the secret must be the first input
-    secret.0.hash(&mut hasher);
+    let mut hasher = SipHasher13::new_with_key(&secret.0);
     saddr.hash(&mut hasher);
     epoch_mins.hash(&mut hasher);
 
