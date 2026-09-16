@@ -26,6 +26,12 @@ impl From<[u8; 16]> for CookieSecret {
     }
 }
 
+impl AsRef<[u8; 16]> for CookieSecret {
+    fn as_ref(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
 impl Debug for CookieSecret {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("CookieSecret").finish()
@@ -39,7 +45,7 @@ impl Debug for CookieSecret {
 ///
 /// [`ConnInitSettings::cookie_epoch_mins`]: crate::settings::ConnInitSettings::cookie_epoch_mins
 pub fn gen_cookie(secret: &CookieSecret, saddr: &SocketAddr, epoch_mins: u64) -> i32 {
-    let mut hasher = SipHasher13::new_with_key(&secret.0);
+    let mut hasher = SipHasher13::new_with_key(secret.as_ref());
     saddr.hash(&mut hasher);
     epoch_mins.hash(&mut hasher);
 
