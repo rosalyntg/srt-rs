@@ -1,5 +1,7 @@
 use std::fmt::{self, Debug, Display, Formatter};
 
+use rand::RngCore;
+
 pub use crate::{
     options::{KeySize, Passphrase},
     packet::{CipherType, DataEncryption, KeyingMaterialMessage},
@@ -100,6 +102,10 @@ pub struct CipherSettings {
     pub key_settings: KeySettings,
     pub key_refresh: KeyMaterialRefreshSettings,
     pub stream_keys: StreamEncryptionKeys,
+    /// Seed for the key-refresh RNG: refreshed session keys are drawn from
+    /// this, never derived from the initial key material (which would forfeit
+    /// forward secrecy). Injected so an entire session replays from a seed.
+    pub refresh_seed: [u8; 32],
 }
 
 impl CipherSettings {
@@ -107,11 +113,15 @@ impl CipherSettings {
         key_settings: &KeySettings,
         km_refresh: &KeyMaterialRefreshSettings,
         cipher: CipherType,
+        rng: &mut impl RngCore,
     ) -> Self {
+        let mut refresh_seed = [0u8; 32];
+        rng.fill_bytes(&mut refresh_seed);
         Self {
             key_settings: key_settings.clone(),
             key_refresh: km_refresh.clone(),
-            stream_keys: StreamEncryptionKeys::new_random(key_settings.key_size, cipher),
+            stream_keys: StreamEncryptionKeys::new_random(key_settings.key_size, cipher, rng),
+            refresh_seed,
         }
     }
 
@@ -119,11 +129,15 @@ impl CipherSettings {
         key_settings: &KeySettings,
         km_refresh: &KeyMaterialRefreshSettings,
         key_material: &KeyingMaterialMessage,
+        rng: &mut impl RngCore,
     ) -> Result<Self, KeyMaterialError> {
+        let mut refresh_seed = [0u8; 32];
+        rng.fill_bytes(&mut refresh_seed);
         Ok(Self {
             stream_keys: StreamEncryptionKeys::unwrap_from(key_settings, key_material)?,
             key_settings: key_settings.clone(),
             key_refresh: km_refresh.clone(),
+            refresh_seed,
         })
     }
 

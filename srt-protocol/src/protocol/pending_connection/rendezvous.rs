@@ -51,8 +51,9 @@ impl Rendezvous {
         remote_public: SocketAddr,
         init_settings: ConnInitSettings,
         starting_seqnum: SeqNumber,
+        now: Instant,
     ) -> Self {
-        let cookie = gen_cookie(&local_addr);
+        let cookie = init_settings.gen_cookie(&local_addr, now);
         let last_packet = (
             ControlPacket {
                 dest_sockid: SocketId(0),

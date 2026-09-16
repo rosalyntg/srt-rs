@@ -141,8 +141,8 @@ impl Listen {
                 // secret key and sends it back to the client. The client must then send
                 // back the same cookie to the server.
 
-                // generate the cookie, which is just a hash of the address + time
-                let cookie = gen_cookie(&from);
+                // generate the cookie, which is just a keyed hash of the address + time
+                let cookie = self.init_settings.gen_cookie(&from, now);
 
                 // we expect HSv5, so upgrade it
                 // construct a packet to send back
@@ -344,8 +344,17 @@ mod test {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8765)
     }
 
+    // fixed cookie inputs so test_conclusion's cookie matches
+    fn test_settings() -> ConnInitSettings {
+        ConnInitSettings {
+            cookie_secret: CookieSecret::from([7; 16]),
+            clock_anchor: (Instant::now(), 1234 * 60),
+            ..Default::default()
+        }
+    }
+
     fn test_listen() -> Listen {
-        Listen::new(ConnInitSettings::default(), false)
+        Listen::new(test_settings(), false)
     }
 
     fn test_induction() -> HandshakeControlInfo {
@@ -368,7 +377,7 @@ mod test {
             max_flow_size: PacketCount(256_000),
             shake_type: ShakeType::Conclusion,
             socket_id: random(),
-            syn_cookie: gen_cookie(&conn_addr()),
+            syn_cookie: gen_cookie(&CookieSecret::from([7; 16]), &conn_addr(), 1234),
             peer_addr: IpAddr::from([127, 0, 0, 1]),
             info: HandshakeVsInfo::V5(HsV5Info {
                 key_size: KeySize::Unspecified,
@@ -546,7 +555,7 @@ mod test {
 
     #[test]
     fn reject() {
-        let mut l = Listen::new(ConnInitSettings::default(), true);
+        let mut l = Listen::new(test_settings(), true);
 
         let resp = l.handle_packet(
             Instant::now(),
@@ -575,7 +584,7 @@ mod test {
 
     #[test]
     fn advertise_key_size() {
-        let mut l = Listen::new(ConnInitSettings::default(), true);
+        let mut l = Listen::new(test_settings(), true);
 
         l.handle_packet(
             Instant::now(),

@@ -27,7 +27,13 @@ pub async fn bind_with(
     let socket_id = init_settings.local_sockid;
 
     let mut tick_interval = interval(Duration::from_millis(100));
-    let mut rendezvous = Rendezvous::new(local_addr, remote_public, init_settings, starting_seqno);
+    let mut rendezvous = Rendezvous::new(
+        local_addr,
+        remote_public,
+        init_settings,
+        starting_seqno,
+        Instant::now(),
+    );
     loop {
         let result = select! {
             now = tick_interval.tick().fuse() => rendezvous.handle_tick(now.into()),

@@ -1630,6 +1630,7 @@ dependencies = [
  "pretty_env_logger",
  "proptest",
  "rand",
+ "rand_chacha",
  "rand_distr",
  "regex",
  "sha-1",
