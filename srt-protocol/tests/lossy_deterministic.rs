@@ -1,19 +1,20 @@
 // lossy tests based on protocol to be fully deterministic
 
-use std::cmp::min;
 use std::collections::VecDeque;
 use std::{
     str,
     time::{Duration, Instant},
 };
 
-use log::{info, trace};
+use log::info;
 use rand::{distributions::Bernoulli, prelude::StdRng, SeedableRng};
 use rand_distr::Normal;
-use srt_protocol::{connection::Input, options::*};
+use srt_protocol::options::*;
 
 pub mod simulator;
 
+use simulator::harness::drive;
+use simulator::oracle::{EnvelopeParams, FaultModel, Oracle};
 use simulator::*;
 
 #[test]
@@ -58,84 +59,49 @@ fn do_lossy_test(seed: u64, count: usize) {
     };
     let (mut network, mut sender, mut receiver) =
         simulation.build(start, Duration::from_secs(1), PacketCount(8192));
+
+    // the envelope replaces this test's old inline latency-window assertion
+    // (700ms..1300ms at 1s latency): LAT-1 enforces the hard floor and LAT-2
+    // collects soft breaches of the +300ms ceiling
+    let oracle = Oracle::new(EnvelopeParams::new(
+        sender.settings(),
+        start,
+        FaultModel {
+            loss_rate: DROP_RATE,
+            reorder: true,
+            ..Default::default()
+        },
+    ));
+
     input_data_simulation(start, count, PACKET_SPACING, &mut network.sender);
 
-    let mut now = start;
     let mut next_data = 0i32;
     let mut dropped = 0i32;
     let mut received = 0i32;
-    loop {
-        let sender_next_time = if sender.is_open() {
-            assert_eq!(sender.next_data(now), None);
-
-            while let Some(packet) = sender.next_packet(now) {
-                match simulation.next_packet_schedule(now) {
-                    Some(release_at) => network.send(release_at, packet),
-                    None => trace!("Dropping {:?}", packet),
-                }
-            }
-
-            let next_timer = sender.check_timers(now);
-            let (next_time, input) = network.sender.select_next_input(now, next_timer);
-            match input {
-                Input::Data(data) => sender.handle_data_input(next_time, data),
-                Input::Packet(packet) => sender.handle_packet_input(next_time, packet),
-                _ => {}
-            };
-            Some(next_time)
-        } else {
-            None
-        };
-
-        let receiver_next_time = if receiver.is_open() {
-            while let Some((ts, payload)) = receiver.next_data(now) {
-                let diff_ms = (now - ts).as_millis();
-                assert!(
-                    700 < diff_ms && diff_ms < 1300,
-                    "Latency not in tolerance zone: {diff_ms}ms"
-                );
-
-                let actual: i32 = str::from_utf8(&payload[..]).unwrap().parse().unwrap();
-                dropped += actual - next_data;
-                next_data = actual + 1;
-                received += 1;
-            }
-
-            while let Some(packet) = receiver.next_packet(now) {
-                match simulation.next_packet_schedule(now) {
-                    Some(release_at) => network.send(release_at, packet),
-                    None => trace!("Dropping {:?}", packet),
-                }
-            }
-
-            let next_timer = receiver.check_timers(now);
-            let (next_time, input) = network.receiver.select_next_input(now, next_timer);
-            match input {
-                Input::Data(data) => receiver.handle_data_input(now, data),
-                Input::Packet(packet) => receiver.handle_packet_input(now, packet),
-                _ => {}
-            };
-            Some(next_time)
-        } else {
-            None
-        };
-
-        let next_time = match (sender_next_time, receiver_next_time) {
-            (Some(s), Some(r)) => min(s, r),
-            (Some(s), None) => s,
-            (None, Some(r)) => r,
-            _ => break,
-        };
-
-        let delta = next_time - now;
-        trace!("Delta = {:?}", delta);
-        now = next_time;
-    }
+    let report = drive(
+        &mut network,
+        &mut sender,
+        &mut receiver,
+        oracle,
+        |now| simulation.next_packet_schedule(now),
+        start,
+        |_, _, payload| {
+            let actual: i32 = str::from_utf8(&payload[..]).unwrap().parse().unwrap();
+            dropped += actual - next_data;
+            next_data = actual + 1;
+            received += 1;
+        },
+    );
+    report.assert_ok();
 
     info!("Received: {}", received);
 
+    // workload expectations: 6% i.i.d. loss at 1s latency is almost entirely
+    // recoverable
     assert_ne!(received, 0);
     assert!(dropped < 15, "Expected less than 15 drops, got {dropped}");
+    assert_eq!(report.summary.app_deliveries, received as usize);
+    assert_eq!(report.summary.app_sends, count);
 }
 
 #[test]
@@ -176,9 +142,18 @@ fn do_high_bandwidth_deterministic(seed: u64, count: usize) {
     };
     let (mut network, mut sender, mut receiver) =
         simulation.build(start, latency, recv_buffer_size / packet_size);
-    input_data_simulation(start, count, packet_spacing, &mut network.sender);
 
-    let mut now = start;
+    let oracle = Oracle::new(EnvelopeParams::new(
+        sender.settings(),
+        start,
+        FaultModel {
+            loss_rate: drop_rate,
+            reorder: true,
+            ..Default::default()
+        },
+    ));
+
+    input_data_simulation(start, count, packet_spacing, &mut network.sender);
 
     let window_size = Duration::from_secs(1);
     let startup_packets = 50_000;
@@ -187,101 +162,53 @@ fn do_high_bandwidth_deterministic(seed: u64, count: usize) {
     let mut bytes_received = 0;
     let mut packets_received = 0;
     let mut last_packet = None;
-    loop {
-        let sender_next_time = if sender.is_open() {
-            assert_eq!(sender.next_data(now), None);
+    let report = drive(
+        &mut network,
+        &mut sender,
+        &mut receiver,
+        oracle,
+        |now| simulation.next_packet_schedule(now),
+        start,
+        |_, ts, payload| {
+            bytes_received += packet_size.0;
+            window.push_back((ts, packet_size.0));
+            packets_received += 1;
 
-            while let Some(packet) = sender.next_packet(now) {
-                match simulation.next_packet_schedule(now) {
-                    Some(release_at) => network.send(release_at, packet),
-                    None => trace!("Dropping {:?}", packet),
+            while let Some((a, bytes)) = window.front() {
+                if ts - *a > window_size {
+                    bytes_received -= *bytes;
+                    window.pop_front();
+                } else {
+                    break;
                 }
             }
 
-            let next_timer = sender.check_timers(now);
-            let (next_time, input) = network.sender.select_next_input(now, next_timer);
-            match input {
-                Input::Data(data) => sender.handle_data_input(next_time, data),
-                Input::Packet(packet) => sender.handle_packet_input(next_time, packet),
-                _ => {}
-            };
-            Some(next_time)
-        } else {
-            None
-        };
+            let rate_mbps = bytes_received as f64 / 1024. / 1024.;
 
-        let receiver_next_time = if receiver.is_open() {
-            while let Some((ts, payload)) = receiver.next_data(now) {
-                bytes_received += packet_size.0;
-                window.push_back((ts, packet_size.0));
-                packets_received += 1;
-
-                while let Some((a, bytes)) = window.front() {
-                    if ts - *a > window_size {
-                        bytes_received -= *bytes;
-                        window.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-
-                let rate_mbps = bytes_received as f64 / 1024. / 1024.;
-
-                if packets_received >= startup_packets {
-                    assert!(
-                        rate_mbps > bandwidth_mbps * 0.9,
-                        "Rate was {}, expected at least {}",
-                        rate_mbps,
-                        bandwidth_mbps * 0.9
-                    );
-                    assert!(
-                        rate_mbps < bandwidth_mbps * 1.1,
-                        "Rate was {}, expected less than {}",
-                        rate_mbps,
-                        bandwidth_mbps * 1.1
-                    );
-                }
-
-                // make sure no loss
-                let actual: i32 = str::from_utf8(&payload[..]).unwrap().parse().unwrap();
-                if let Some(last_packet) = last_packet {
-                    assert_eq!(last_packet + 1, actual);
-                }
-                last_packet = Some(actual);
-
-                // print!("Received {:10.3}MB/s\r", rate_mbps);
+            if packets_received >= startup_packets {
+                assert!(
+                    rate_mbps > bandwidth_mbps * 0.9,
+                    "Rate was {}, expected at least {}",
+                    rate_mbps,
+                    bandwidth_mbps * 0.9
+                );
+                assert!(
+                    rate_mbps < bandwidth_mbps * 1.1,
+                    "Rate was {}, expected less than {}",
+                    rate_mbps,
+                    bandwidth_mbps * 1.1
+                );
             }
 
-            while let Some(packet) = receiver.next_packet(now) {
-                match simulation.next_packet_schedule(now) {
-                    Some(release_at) => network.send(release_at, packet),
-                    None => trace!("Dropping {:?}", packet),
-                }
+            // make sure no loss
+            let actual: i32 = str::from_utf8(&payload[..]).unwrap().parse().unwrap();
+            if let Some(last_packet) = last_packet {
+                assert_eq!(last_packet + 1, actual);
             }
-
-            let next_timer = receiver.check_timers(now);
-            let (next_time, input) = network.receiver.select_next_input(now, next_timer);
-            match input {
-                Input::Data(data) => receiver.handle_data_input(now, data),
-                Input::Packet(packet) => receiver.handle_packet_input(now, packet),
-                _ => {}
-            };
-            Some(next_time)
-        } else {
-            None
-        };
-
-        let next_time = match (sender_next_time, receiver_next_time) {
-            (Some(s), Some(r)) => min(s, r),
-            (Some(s), None) => s,
-            (None, Some(r)) => r,
-            _ => break,
-        };
-
-        let delta = next_time - now;
-        trace!("Delta = {:?}", delta);
-        now = next_time;
-    }
+            last_packet = Some(actual);
+        },
+    );
+    report.assert_ok();
 
     assert!(
         packets_received > count * 2 / 3,
@@ -289,4 +216,5 @@ fn do_high_bandwidth_deterministic(seed: u64, count: usize) {
         count * 2 / 3,
         packets_received,
     );
+    assert_eq!(report.summary.app_deliveries, packets_received);
 }

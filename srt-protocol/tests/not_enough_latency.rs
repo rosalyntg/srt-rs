@@ -1,17 +1,16 @@
-use log::{info, trace};
+use log::info;
 use rand::{prelude::StdRng, SeedableRng};
 use rand_distr::{Bernoulli, Normal};
-use srt_protocol::connection::{DuplexConnection, Input};
 use std::{
-    cmp::min,
     str,
     time::{Duration, Instant},
 };
 
 pub mod simulator;
 
+use simulator::harness::drive;
 use simulator::noise::CorrelatedLossSimulation;
-use simulator::oracle::{EnvelopeParams, FaultModel, Oracle, Report, Side, WireFate};
+use simulator::oracle::{EnvelopeParams, FaultModel, Oracle, Report};
 use simulator::*;
 use srt_protocol::options::PacketCount;
 
@@ -49,131 +48,6 @@ fn envelope_report_is_deterministic() {
     assert_eq!(format!("{report_a:?}"), format!("{report_b:?}"));
 }
 
-/// Drives both connections to completion, feeding the oracle every observable
-/// event; returns (report, delivered count, gap-dropped count, last delivered id).
-fn drive(
-    network: &mut NetworkSimulator,
-    sender: &mut DuplexConnection,
-    receiver: &mut DuplexConnection,
-    mut oracle: Oracle,
-    mut schedule: impl FnMut(Instant) -> Option<Instant>,
-    start: Instant,
-) -> (Report, usize, usize, usize) {
-    let mut now = start;
-    let mut total_recvd = 0;
-    let mut total_dropped = 0;
-    let mut last_data = 0;
-
-    loop {
-        let sender_next_time = if sender.is_open() {
-            assert_eq!(sender.next_data(now), None);
-
-            while let Some(packet) = sender.next_packet(now) {
-                let release_at = schedule(now);
-                oracle.on_wire_packet(
-                    Side::Sender,
-                    now,
-                    &packet.0,
-                    WireFate::from_schedule(release_at),
-                );
-                match release_at {
-                    Some(release_at) => network.send(release_at, packet),
-                    None => trace!("Dropping {:?}", packet),
-                }
-            }
-
-            let next_timer = sender.check_timers(now);
-            let (next_time, input) = network.sender.select_next_input(now, next_timer);
-            match &input {
-                Input::Data(Some((at, payload))) => oracle.on_app_send(*at, payload),
-                Input::Data(None) => oracle.on_app_send_closed(next_time),
-                _ => {}
-            }
-            match input {
-                Input::Data(data) => sender.handle_data_input(next_time, data),
-                Input::Packet(packet) => {
-                    if let Ok((packet, _)) = &packet {
-                        oracle.on_packet_ingested(Side::Sender, packet);
-                    }
-                    sender.handle_packet_input(next_time, packet)
-                }
-                _ => {}
-            };
-            Some(next_time)
-        } else {
-            if oracle.sender_open() {
-                oracle.on_closed(Side::Sender, now);
-            }
-            None
-        };
-
-        let receiver_next_time = if receiver.is_open() {
-            while let Some((ts, by)) = receiver.next_data(now) {
-                oracle.on_app_deliver(now, ts, &by);
-
-                total_recvd += 1;
-
-                let id = str::from_utf8(&by).unwrap().parse().unwrap();
-
-                assert!(id > last_data, "Received {id} after {last_data}");
-
-                if last_data + 1 != id {
-                    info!("Packets [{}, {}) dropped", last_data + 1, id);
-                    total_dropped += id - (last_data + 1);
-                }
-                last_data = id;
-            }
-
-            while let Some(packet) = receiver.next_packet(now) {
-                let release_at = schedule(now);
-                oracle.on_wire_packet(
-                    Side::Receiver,
-                    now,
-                    &packet.0,
-                    WireFate::from_schedule(release_at),
-                );
-                match release_at {
-                    Some(release_at) => network.send(release_at, packet),
-                    None => trace!("Dropping {:?}", packet),
-                }
-            }
-
-            let next_timer = receiver.check_timers(now);
-            let (next_time, input) = network.receiver.select_next_input(now, next_timer);
-            match input {
-                Input::Data(data) => receiver.handle_data_input(now, data),
-                Input::Packet(packet) => {
-                    if let Ok((packet, _)) = &packet {
-                        oracle.on_packet_ingested(Side::Receiver, packet);
-                    }
-                    receiver.handle_packet_input(now, packet)
-                }
-                _ => {}
-            };
-            Some(next_time)
-        } else {
-            if oracle.receiver_open() {
-                oracle.on_closed(Side::Receiver, now);
-            }
-            None
-        };
-
-        let next_time = match (sender_next_time, receiver_next_time) {
-            (Some(s), Some(r)) => min(s, r),
-            (Some(s), None) => s,
-            (None, Some(r)) => r,
-            _ => break,
-        };
-
-        let delta = next_time - now;
-        trace!("Delta = {:?}", delta);
-        now = next_time;
-    }
-
-    let report = oracle.finish(now, sender.statistics(), receiver.statistics());
-    (report, total_recvd, total_dropped, last_data)
-}
-
 fn do_not_enough_latency(seed: u64, packets: usize) -> Report {
     println!("not_enough_latency seed is {seed}");
 
@@ -208,13 +82,29 @@ fn do_not_enough_latency(seed: u64, packets: usize) -> Report {
 
     input_data_simulation(start, packets, PACKET_SPACING, &mut network.sender);
 
-    let (report, total_recvd, total_dropped, last_data) = drive(
+    let mut total_recvd = 0;
+    let mut total_dropped = 0;
+    let mut last_data = 0;
+    let report = drive(
         &mut network,
         &mut sender,
         &mut receiver,
         oracle,
         |now| simulation.next_packet_schedule(now),
         start,
+        |_, _, by| {
+            total_recvd += 1;
+
+            let id = str::from_utf8(by).unwrap().parse().unwrap();
+
+            assert!(id > last_data, "Received {id} after {last_data}");
+
+            if last_data + 1 != id {
+                info!("Packets [{}, {}) dropped", last_data + 1, id);
+                total_dropped += id - (last_data + 1);
+            }
+            last_data = id;
+        },
     );
     report.assert_ok();
 
@@ -284,13 +174,15 @@ fn do_bursty_loss(seed: u64, packets: usize) -> Report {
 
     input_data_simulation(start, packets, PACKET_SPACING, &mut network.sender);
 
-    let (report, total_recvd, _total_dropped, _last_data) = drive(
+    let mut total_recvd = 0;
+    let report = drive(
         &mut network,
         &mut sender,
         &mut receiver,
         oracle,
         |now| simulation.next_packet_schedule(now),
         start,
+        |_, _, _| total_recvd += 1,
     );
     report.assert_ok();
 
