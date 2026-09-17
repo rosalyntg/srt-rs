@@ -219,6 +219,7 @@ impl Oracle {
         self.report.summary.originals_emitted = self.ledger.wire.sender.originals;
         self.report.summary.retransmits_emitted = self.ledger.wire.sender.retransmits;
         self.report.summary.drop_request_ranges = self.ledger.drop_requests.len();
+        self.report.summary.km_refresh_requests = self.ledger.wire.sender.km_refresh_requests;
 
         ordering::gaps_are_announced_drops(&self.params, &self.ledger, &mut self.report);
         completeness::every_send_accounted_once(&self.params, &self.ledger, &mut self.report);

@@ -34,6 +34,13 @@ pub fn drive(
     start: Instant,
     mut on_deliver: impl FnMut(Instant, Instant, &Bytes),
 ) -> Report {
+    // replicate the connection's ingress filter (src/connection/mod.rs
+    // handle_packet): packets whose dest socket id does not match are silently
+    // discarded before any statistic increments — e.g. handshake
+    // retransmissions still in flight from the establishment phase
+    let sender_sockid = sender.settings().local_sockid;
+    let receiver_sockid = receiver.settings().local_sockid;
+
     let mut now = start;
 
     loop {
@@ -65,7 +72,9 @@ pub fn drive(
                 Input::Data(data) => sender.handle_data_input(next_time, data),
                 Input::Packet(packet) => {
                     if let Ok((packet, _)) = &packet {
-                        oracle.on_packet_ingested(Side::Sender, packet);
+                        if packet.dest_sockid() == sender_sockid {
+                            oracle.on_packet_ingested(Side::Sender, packet);
+                        }
                     }
                     sender.handle_packet_input(next_time, packet)
                 }
@@ -105,7 +114,9 @@ pub fn drive(
                 Input::Data(data) => receiver.handle_data_input(now, data),
                 Input::Packet(packet) => {
                     if let Ok((packet, _)) = &packet {
-                        oracle.on_packet_ingested(Side::Receiver, packet);
+                        if packet.dest_sockid() == receiver_sockid {
+                            oracle.on_packet_ingested(Side::Receiver, packet);
+                        }
                     }
                     receiver.handle_packet_input(now, packet)
                 }

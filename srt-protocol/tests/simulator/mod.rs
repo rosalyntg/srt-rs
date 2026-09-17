@@ -17,6 +17,7 @@ use srt_protocol::{
     protocol::handshake::Handshake,
 };
 
+pub mod establish;
 pub mod harness;
 pub mod noise;
 pub mod oracle;
