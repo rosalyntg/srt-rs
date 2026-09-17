@@ -15,7 +15,6 @@ use crate::{
 };
 
 use super::{
-    cookie::gen_cookie,
     hsv5::{gen_hsv5_response, start_hsv5_initiation, GenHsv5Result, StartedInitiator},
     ConnectError, ConnectionReject, ConnectionResult,
 };

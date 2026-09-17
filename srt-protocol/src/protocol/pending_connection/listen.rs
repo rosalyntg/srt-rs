@@ -3,9 +3,8 @@ use std::{convert::TryInto, net::SocketAddr, time::Instant};
 use crate::{packet::*, protocol::handshake::Handshake, settings::*};
 
 use super::{
-    cookie::gen_cookie, hsv5::gen_access_control_response, hsv5::GenHsv5Result,
-    AccessControlRequest, AccessControlResponse, ConnectError, Connection, ConnectionReject,
-    ConnectionResult,
+    hsv5::gen_access_control_response, hsv5::GenHsv5Result, AccessControlRequest,
+    AccessControlResponse, ConnectError, Connection, ConnectionReject, ConnectionResult,
 };
 
 use ConnectionResult::*;
@@ -338,7 +337,7 @@ mod test {
 
     use crate::options::*;
 
-    use super::*;
+    use super::{super::cookie::gen_cookie, *};
 
     fn conn_addr() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8765)

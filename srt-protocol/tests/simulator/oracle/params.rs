@@ -1,0 +1,103 @@
+//! Envelope parameterization.
+//!
+//! The envelope is not one fixed set of rules: which clauses apply, and how strictly,
+//! depends on the connection's negotiated options and on the fault model the network
+//! simulation injects. [`EnvelopeParams`] captures both, and every clause consults it.
+//!
+//! The enable/disable matrix (see each family module for the clauses themselves):
+//!
+//! | Condition | Effect |
+//! |---|---|
+//! | `fault.lossless()` | COMP-3 (exact delivery) becomes HARD; gap clauses are vacuous |
+//! | `!too_late_packet_drop` | COMP-1/2/3 disabled; the configuration is a documented |
+//! |   | deviation (D1: permanent stall) — the oracle only observes, never fails |
+//! | `encrypted` | INT-1 payload identity still holds (payloads compared end-to-end, |
+//! |   | plaintext at both edges); INT-4 (tamper rejection) applies only with |
+//! |   | `fault.corruption`, which no current fault model produces |
+//! | `fault.corruption / duplication` | reserved for future fault models |
+
+use std::time::{Duration, Instant};
+
+use srt_protocol::connection::ConnectionSettings;
+
+/// What the simulated network is allowed to do to packets.
+#[derive(Debug, Clone, Default)]
+pub struct FaultModel {
+    /// Baseline packet loss probability (0.0 = lossless).
+    pub loss_rate: f64,
+    /// Per-packet independent delay implies wire reordering is possible.
+    pub reorder: bool,
+    /// Payload/header corruption (no current model produces this).
+    pub corruption: bool,
+    /// Packet duplication (no current model produces this).
+    pub duplication: bool,
+    /// Loss/delay vary smoothly over time (bursts) rather than i.i.d.
+    pub correlated: bool,
+}
+
+impl FaultModel {
+    pub fn lossless(&self) -> bool {
+        self.loss_rate == 0.0 && !self.corruption
+    }
+}
+
+/// Everything the envelope clauses need to know about the connection under test
+/// and the network it ran over.
+#[derive(Debug, Clone)]
+pub struct EnvelopeParams {
+    /// Simulation epoch; violation timestamps are reported relative to this.
+    pub start: Instant,
+    /// The receiver's effective TSBPD latency (negotiated: max of both sides'
+    /// declarations — `hsv5.rs`; in the simulator both sides are built equal).
+    pub latency: Duration,
+    /// Negotiated too-late packet drop (local AND peer-advertised).
+    pub too_late_packet_drop: bool,
+    /// Periodic NAK reports enabled (affects only documented latency terms).
+    pub nak_report: bool,
+    /// Whether a cipher is configured.
+    pub encrypted: bool,
+    /// The fault model the drive loop used.
+    pub fault: FaultModel,
+    /// LAT-2 (upper bound) tolerance. Default 300ms: the in-tree empirical
+    /// envelope from `lossy_deterministic.rs` (±300ms at 1s latency). The
+    /// documented error terms are: handshake clock-base offset (±RTT/2 — zero in
+    /// this harness, both sides share `socket_start_time`), drift adjustment
+    /// steps, +5ms receiver `tsbpd_tolerance`, release-wakeup granularity when
+    /// the buffer front is a loss (+20ms NAK floor … +300ms EXP floor), and
+    /// output-queue delay.
+    pub latency_tolerance: Duration,
+    /// LAT-1 (lower bound) tolerance. Default 6ms: the receiver's hardcoded 5ms
+    /// `tsbpd_tolerance` (`receiver/buffer.rs:195`) plus 1ms timer granularity.
+    pub early_tolerance: Duration,
+    /// QUI-1 scheduling slack added on top of the structural close bound.
+    pub quiescence_slack: Duration,
+    /// QUI-1 fallback bound for a peer that never receives the Shutdown packet
+    /// (which is legal — N-1: "this is UDP so there's no guarantee"). The orphaned
+    /// side breaks on the EXP timer only after >16 expirations with a growing
+    /// period (src/protocol/time/mod.rs: period_k = max(k·(4·RTT+RTTVar+SYN),
+    /// k·300ms)), i.e. a *cumulative* backoff of Σk·period ≈ 46s at the 300ms
+    /// floor and more at high RTT — not the 5s peer-idle constant one might
+    /// expect. Default is a generous ceiling; the oracle separately observes
+    /// when the slow path was taken.
+    pub orphan_close_bound: Duration,
+    /// Mean RTT hint (2× mean one-way delay) for documentation/reporting.
+    pub mean_rtt_hint: Duration,
+}
+
+impl EnvelopeParams {
+    pub fn new(settings: &ConnectionSettings, start: Instant, fault: FaultModel) -> Self {
+        EnvelopeParams {
+            start,
+            latency: settings.recv_tsbpd_latency.max(settings.send_tsbpd_latency),
+            too_late_packet_drop: settings.too_late_packet_drop,
+            nak_report: settings.nak_report,
+            encrypted: settings.cipher.is_some(),
+            fault,
+            latency_tolerance: Duration::from_millis(300),
+            early_tolerance: Duration::from_millis(6),
+            quiescence_slack: Duration::from_secs(1),
+            orphan_close_bound: Duration::from_secs(120),
+            mean_rtt_hint: Duration::ZERO,
+        }
+    }
+}
