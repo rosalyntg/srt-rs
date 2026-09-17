@@ -8,7 +8,7 @@ use std::{
 use aes::{Aes128, Aes192, Aes256};
 use cipher::KeyInit;
 use hmac::Hmac;
-use rand::{rngs::OsRng, RngCore};
+use rand::RngCore;
 use sha1::Sha1;
 
 use crate::{

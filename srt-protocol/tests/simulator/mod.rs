@@ -17,6 +17,9 @@ use srt_protocol::{
     protocol::handshake::Handshake,
 };
 
+pub mod noise;
+pub mod oracle;
+
 struct ScheduledInput(Instant, Input);
 
 impl PartialEq for ScheduledInput {
