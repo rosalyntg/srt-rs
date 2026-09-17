@@ -83,7 +83,7 @@ fn do_lossy_test(seed: u64, count: usize) {
         &mut sender,
         &mut receiver,
         oracle,
-        |now| simulation.next_packet_schedule(now),
+        |now| simulation.next_packet_schedule(now).into(),
         start,
         |_, _, payload| {
             let actual: i32 = str::from_utf8(&payload[..]).unwrap().parse().unwrap();
@@ -167,7 +167,7 @@ fn do_high_bandwidth_deterministic(seed: u64, count: usize) {
         &mut sender,
         &mut receiver,
         oracle,
-        |now| simulation.next_packet_schedule(now),
+        |now| simulation.next_packet_schedule(now).into(),
         start,
         |_, ts, payload| {
             bytes_received += packet_size.0;

@@ -1,5 +1,5 @@
 use std::{
-    cmp::min,
+    cmp::{max, min},
     collections::VecDeque,
     convert::TryFrom,
     ops::Range,
@@ -266,6 +266,11 @@ impl ReceiveBuffer {
         &mut self,
         now: Instant,
     ) -> Result<Option<(Instant, Bytes)>, MessageError> {
+        // TSBPD release and too-late drops both map remote timestamps to local
+        // time; until the remote clock is anchored that mapping is untrusted
+        if !self.remote_clock.is_anchored() {
+            return Ok(None);
+        }
         let timestamp = match self.front_ts() {
             Some(timestamp) => timestamp,
             None => return self.drop_too_late_packets(now),
@@ -348,19 +353,41 @@ impl ReceiveBuffer {
     pub fn drop_packets(&mut self, range: Range<SeqNumber>) -> usize {
         // if start of the range has been dropped already, just drop everything after
         let first_idx = self.clamped_index_for_seqno(range.start);
-        let last_idx = self.clamped_index_for_seqno(range.end);
+        // a corrupted or hostile request can clamp inverted; treat it as empty
+        let last_idx = max(first_idx, self.clamped_index_for_seqno(range.end));
         self.buffer
             .range_mut(first_idx..last_idx)
             .filter_map(|p| p.drop_unreceived())
             .count()
     }
 
+    /// The next instant at which [`Self::pop_next_message`] will make progress
+    /// (release or drop), or `None` if only an arriving packet can unblock it.
+    /// Returning an instant where pop would do nothing busy-waits the caller's
+    /// event loop (and freezes simulated time in the DST harness).
     pub fn next_message_release_time(&self) -> Option<Instant> {
-        self.buffer
-            .front()
-            .filter(|p| p.is_first())?
-            .data_packet()
-            .map(|d| self.remote_clock.instant_from(d.timestamp) + self.tsbpd_latency)
+        if !self.remote_clock.is_anchored() {
+            // nothing can release until the clock anchors, and anchoring is
+            // driven by arriving packets, not by time passing
+            return None;
+        }
+        let front = self.buffer.front()?.data_packet()?;
+        let release = self.remote_clock.instant_from(front.timestamp) + self.tsbpd_latency;
+        if !front.message_loc.contains(PacketLocation::FIRST)
+            || self.next_message_packet_count().is_some()
+        {
+            // releasable (complete front message) or droppable (stray
+            // continuation packet) as soon as its play time arrives
+            Some(release)
+        } else if self.too_late_packet_drop {
+            // incomplete front message: the next actionable event is its
+            // too-late drop, one tolerance window after play time
+            Some(release + self.tsbpd_tolerance)
+        } else {
+            // without TLPKTDROP an incomplete front message has no scheduled
+            // event: it releases only if the missing packets arrive (D1)
+            None
+        }
     }
 
     fn append_next(&mut self, data: DataPacket) -> Result<DataPacketAction, DataPacketError> {
@@ -545,6 +572,18 @@ mod receive_buffer {
     use DataPacketAction::*;
     use DataPacketError::*;
 
+    // the remote clock anchors only after three agreeing samples; tests
+    // exercise buffer mechanics, so anchor it trivially (zero drift)
+    fn anchor(buf: &mut ReceiveBuffer, start: Instant) {
+        for _ in 0..3 {
+            let _ = buf.synchronize_clock(start, TimeStamp::MIN);
+        }
+    }
+
+    // the buffer's hardcoded tsbpd_tolerance: incomplete front messages
+    // schedule their too-late drop one tolerance window after play time
+    const TOLERANCE: Duration = Duration::from_millis(5);
+
     fn basic_pack() -> DataPacket {
         DataPacket {
             seq_number: SeqNumber(1),
@@ -566,6 +605,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(3);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         assert_eq!(buf.next_ack_dsn(), init_seq_num);
         assert_eq!(buf.next_message_release_time(), None);
@@ -579,6 +619,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(5);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         assert_eq!(
             buf.push_packet(
@@ -595,7 +636,10 @@ mod receive_buffer {
             })
         );
         assert_eq!(buf.next_ack_dsn(), init_seq_num + 1);
-        assert_eq!(buf.next_message_release_time(), Some(start + tsbpd));
+        assert_eq!(
+            buf.next_message_release_time(),
+            Some(start + tsbpd + TOLERANCE)
+        );
         assert_eq!(buf.pop_next_message(start + tsbpd), Ok(None));
     }
 
@@ -606,6 +650,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(0);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         assert_eq!(
             buf.push_packet(
@@ -622,7 +667,10 @@ mod receive_buffer {
             })
         );
         assert_eq!(buf.next_ack_dsn(), init_seq_num + 1);
-        assert_eq!(buf.next_message_release_time(), Some(start + tsbpd));
+        assert_eq!(
+            buf.next_message_release_time(),
+            Some(start + tsbpd + TOLERANCE)
+        );
         assert_eq!(buf.pop_next_message(start + tsbpd), Ok(None));
 
         // 1 lost packet
@@ -638,7 +686,10 @@ mod receive_buffer {
             Ok(ReceivedWithLoss([init_seq_num + 1].iter().collect()))
         );
         assert_eq!(buf.next_ack_dsn(), init_seq_num + 1);
-        assert_eq!(buf.next_message_release_time(), Some(start + tsbpd));
+        assert_eq!(
+            buf.next_message_release_time(),
+            Some(start + tsbpd + TOLERANCE)
+        );
         assert_eq!(
             buf.pop_next_message(start + tsbpd * 2),
             Err(MessageError {
@@ -655,6 +706,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(5);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         assert_eq!(
             buf.push_packet(
@@ -671,7 +723,10 @@ mod receive_buffer {
             })
         );
         assert_eq!(buf.next_ack_dsn(), init_seq_num + 1);
-        assert_eq!(buf.next_message_release_time(), Some(start + tsbpd));
+        assert_eq!(
+            buf.next_message_release_time(),
+            Some(start + tsbpd + TOLERANCE)
+        );
         assert_eq!(buf.pop_next_message(start + tsbpd), Ok(None));
         assert_eq!(buf.pop_next_message(start + tsbpd), Ok(None));
 
@@ -690,7 +745,10 @@ mod receive_buffer {
             })
         );
         assert_eq!(buf.next_ack_dsn(), init_seq_num + 2);
-        assert_eq!(buf.next_message_release_time(), Some(start + tsbpd));
+        assert_eq!(
+            buf.next_message_release_time(),
+            Some(start + tsbpd + TOLERANCE)
+        );
         assert_eq!(buf.pop_next_message(start + tsbpd), Ok(None));
     }
 
@@ -701,6 +759,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(5);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         assert_eq!(
             buf.push_packet(
@@ -747,6 +806,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(5);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
         assert_eq!(
             buf.push_packet(
                 start,
@@ -811,6 +871,7 @@ mod receive_buffer {
         let mean_rtt = TimeSpan::from_micros(10_000);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         assert_eq!(buf.prepare_loss_list(start, mean_rtt), None);
 
@@ -886,6 +947,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(0);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         let now = start;
         let _ = buf.push_packet(
@@ -938,6 +1000,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(5);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, false, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         let now = start;
         let _ = buf.push_packet(
@@ -999,6 +1062,7 @@ mod receive_buffer {
         let mean_rtt = TimeSpan::from_micros(10_000);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
 
         let now = start;
         assert_eq!(
@@ -1026,12 +1090,86 @@ mod receive_buffer {
     }
 
     #[test]
+    fn incomplete_message_release_time() {
+        // the next-timer contract: pop_next_message must make progress at the
+        // returned instant. An incomplete front message is not releasable at
+        // its play time — only droppable one tolerance window later; returning
+        // the play time busy-waits (and freezes simulated time in the DST)
+        let tsbpd = Duration::from_secs(2);
+        let tolerance = Duration::from_millis(5); // hardcoded tsbpd_tolerance
+        let start = Instant::now();
+        let init_seq_num = SeqNumber(5);
+
+        let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
+        let _ = buf.push_packet(
+            start,
+            DataPacket {
+                seq_number: init_seq_num,
+                message_loc: PacketLocation::FIRST,
+                payload: b"first, never last"[..].into(),
+                ..basic_pack()
+            },
+        );
+
+        let wakeup = buf.next_message_release_time().unwrap();
+        assert_eq!(wakeup, start + tsbpd + tolerance);
+        // at the advertised instant the buffer makes progress: it drops the
+        // incomplete message instead of spinning
+        assert!(buf.pop_next_message(wakeup).is_err());
+        assert_eq!(buf.next_message_release_time(), None);
+
+        // without TLPKTDROP there is no scheduled event at all: the message
+        // releases only if the missing packets arrive (deviation D1)
+        let mut buf = ReceiveBuffer::new(start, tsbpd, false, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
+        let _ = buf.push_packet(
+            start,
+            DataPacket {
+                seq_number: init_seq_num,
+                message_loc: PacketLocation::FIRST,
+                payload: b"first, never last"[..].into(),
+                ..basic_pack()
+            },
+        );
+        assert_eq!(buf.next_message_release_time(), None);
+    }
+
+    #[test]
+    fn drop_inverted_range() {
+        // a corrupted or hostile DropRequest can carry a range whose clamped
+        // end lands before its clamped start; it must be a no-op, not a panic
+        let tsbpd = Duration::from_secs(2);
+        let start = Instant::now();
+        let init_seq_num = SeqNumber(5);
+
+        let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
+
+        let _ = buf.push_packet(
+            start,
+            DataPacket {
+                seq_number: init_seq_num + 3,
+                message_loc: PacketLocation::LAST,
+                payload: b"yas"[..].into(),
+                ..basic_pack()
+            },
+        );
+
+        // end before the buffer start, start after it
+        assert_eq!(buf.drop_packets(init_seq_num + 2..init_seq_num - 5), 0);
+        // degenerate empty range
+        assert_eq!(buf.drop_packets(init_seq_num + 2..init_seq_num + 2), 0);
+    }
+
+    #[test]
     fn buffer_sizing() {
         let tsbpd = Duration::from_secs(2);
         let start = Instant::now();
         let init_seq_num = SeqNumber(5);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(10));
+        anchor(&mut buf, start);
 
         assert_eq!(buf.buffer_available(), 10);
 
@@ -1143,6 +1281,7 @@ mod receive_buffer {
         let init_seq_num = SeqNumber(5);
 
         let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(10));
+        anchor(&mut buf, start);
 
         let add_packet = |i, buf: &mut ReceiveBuffer| {
             buf.push_packet(

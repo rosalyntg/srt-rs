@@ -30,7 +30,7 @@ use srt_protocol::{
 };
 
 use simulator::establish::establish;
-use simulator::harness::drive;
+use simulator::harness::{drive, FaultInjector, PacketFate};
 use simulator::noise::CorrelatedLossSimulation;
 use simulator::oracle::{EnvelopeParams, FaultModel, Oracle, Report};
 use simulator::*;
@@ -42,51 +42,106 @@ enum Crypto {
     Gcm,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Net {
+    Iid,
+    Bursty,
+    /// i.i.d. base plus 2% duplication and 2% byte corruption. Only meaningful
+    /// with AES-GCM: corrupted data must fail tag verification and never reach
+    /// the application (INT-1/INT-4), and wire duplicates must be deduplicated
+    /// (INT-2). Plaintext corruption would legitimately deliver corrupted
+    /// bytes (CTR provides no integrity), which the envelope only permits as a
+    /// documented weakening — so it is not exercised here.
+    DupCorrupt,
+}
+
 #[test]
 fn full_lifecycle_plaintext() {
-    do_full_lifecycle(4242424242, 2000, Crypto::None, false);
+    do_full_lifecycle(4242424242, 2000, Crypto::None, Net::Iid);
     for _ in 0..10 {
-        do_full_lifecycle(rand::random(), 2000, Crypto::None, false);
+        do_full_lifecycle(rand::random(), 2000, Crypto::None, Net::Iid);
     }
 }
 
 #[test]
 fn full_lifecycle_ctr_rekey() {
-    do_full_lifecycle(4242424242, 2000, Crypto::Ctr, false);
+    do_full_lifecycle(4242424242, 2000, Crypto::Ctr, Net::Iid);
     for _ in 0..10 {
-        do_full_lifecycle(rand::random(), 2000, Crypto::Ctr, false);
+        do_full_lifecycle(rand::random(), 2000, Crypto::Ctr, Net::Iid);
     }
 }
 
 #[test]
 fn full_lifecycle_gcm_rekey() {
-    do_full_lifecycle(4242424242, 2000, Crypto::Gcm, false);
+    do_full_lifecycle(4242424242, 2000, Crypto::Gcm, Net::Iid);
     for _ in 0..10 {
-        do_full_lifecycle(rand::random(), 2000, Crypto::Gcm, false);
+        do_full_lifecycle(rand::random(), 2000, Crypto::Gcm, Net::Iid);
     }
 }
 
 #[test]
 fn full_lifecycle_gcm_bursty() {
-    do_full_lifecycle(4242424242, 2000, Crypto::Gcm, true);
+    do_full_lifecycle(4242424242, 2000, Crypto::Gcm, Net::Bursty);
     for _ in 0..10 {
-        do_full_lifecycle(rand::random(), 2000, Crypto::Gcm, true);
+        do_full_lifecycle(rand::random(), 2000, Crypto::Gcm, Net::Bursty);
     }
 }
 
 #[test]
+fn full_lifecycle_gcm_duplication_and_corruption() {
+    // every pinned seed below is a regression: each once panicked, hung, or
+    // failed the envelope. In order: a corrupted conclusion KM rejected the
+    // handshake (BadSecret — now retried); a corrupted control timestamp
+    // anchored the TSBPD clock ~900ms off (LAT-1 storm); a wrap-crossing
+    // DropRequest range panicked the oracle ledger's BTreeMap::range; hostile
+    // ACK RTT variance overflowed RTO arithmetic; a KK-bit downgrade bypassed
+    // GCM auth and livelocked the release timer; a corrupted KM key-flags
+    // byte reached aes_unwrap, and a corrupted DropRequest range inverted
+    // ReceiveBuffer::drop_packets' clamped indices
+    do_full_lifecycle(17440425835683864212, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(14762902539885138953, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(4608419048134503994, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(17428204008328163286, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(9057710093616227324, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(14326474929215152156, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(4242424242, 2000, Crypto::Gcm, Net::DupCorrupt);
+    for _ in 0..10 {
+        do_full_lifecycle(rand::random(), 2000, Crypto::Gcm, Net::DupCorrupt);
+    }
+}
+
+/// Deviation D1, demonstrated end-to-end: with `too_late_packet_drop = false`
+/// negotiated by a real handshake, the first unrecovered loss wedges the
+/// receive buffer permanently (the sender's unconditional too-late drop plus
+/// undrainable `Dropped` slots), and everything after it is discarded at
+/// close. The envelope marks the configuration unsupported: the oracle must
+/// emit the D1 observation and no hard violations. This test is a canary — it
+/// FAILS when someone fixes D1, which is the prompt to update the envelope
+/// (enable COMP clauses for the config) and delete this expectation.
+#[test]
+fn full_lifecycle_tlpktdrop_off_stalls_d1() {
+    let report = do_stall_demo(4242424242, 1000);
+    assert!(
+        report.observations.iter().any(|o| o.tag == "D1"),
+        "expected the D1 stall observation; did someone fix D1? \
+         (update the envelope: COMP clauses for tlpktdrop=off, and this test)"
+    );
+}
+
+#[test]
 fn full_lifecycle_is_deterministic() {
-    for &(crypto, bursty) in &[
-        (Crypto::None, false),
-        (Crypto::Gcm, false),
-        (Crypto::Gcm, true),
+    for &(crypto, net) in &[
+        (Crypto::None, Net::Iid),
+        (Crypto::Gcm, Net::Iid),
+        (Crypto::Gcm, Net::Bursty),
+        (Crypto::Gcm, Net::DupCorrupt),
     ] {
-        let report_a = do_full_lifecycle(777, 500, crypto, bursty);
-        let report_b = do_full_lifecycle(777, 500, crypto, bursty);
+        let report_a = do_full_lifecycle(777, 500, crypto, net);
+        let report_b = do_full_lifecycle(777, 500, crypto, net);
         assert_eq!(
             format!("{report_a:?}"),
             format!("{report_b:?}"),
-            "nondeterministic report for {crypto:?} bursty={bursty}"
+            "nondeterministic report for {crypto:?} {net:?}"
         );
     }
 }
@@ -125,8 +180,48 @@ fn settings(seed: u64, channel: u64, crypto: Crypto, start: Instant) -> ConnInit
     }
 }
 
-fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, bursty: bool) -> Report {
-    println!("full_lifecycle seed is {seed} ({crypto:?}, bursty={bursty})");
+fn fault_closure(seed: u64, start: Instant, net: Net) -> Box<dyn FnMut(Instant) -> PacketFate> {
+    const BASE_LOSS: f64 = 0.02;
+    match net {
+        Net::Iid => {
+            let mut iid = RandomLossSimulation {
+                rng: StdRng::seed_from_u64(seed),
+                delay_dist: Normal::new(0.02, 0.004).unwrap(),
+                drop_dist: Bernoulli::new(BASE_LOSS).unwrap(),
+            };
+            Box::new(move |now| iid.next_packet_schedule(now).into())
+        }
+        Net::Bursty => {
+            let mut correlated = CorrelatedLossSimulation::new(
+                seed,
+                start,
+                BASE_LOSS,
+                0.2,
+                Duration::from_millis(50),
+                Duration::from_millis(30),
+                Duration::from_millis(300),
+            );
+            Box::new(move |now| correlated.next_packet_schedule(now).into())
+        }
+        Net::DupCorrupt => {
+            let mut iid = RandomLossSimulation {
+                rng: StdRng::seed_from_u64(seed),
+                delay_dist: Normal::new(0.02, 0.004).unwrap(),
+                drop_dist: Bernoulli::new(BASE_LOSS).unwrap(),
+            };
+            let mut injector = FaultInjector::new(
+                seed,
+                move |now: Instant| iid.next_packet_schedule(now),
+                0.02,
+                0.02,
+            );
+            Box::new(move |now| injector.fate(now))
+        }
+    }
+}
+
+fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Report {
+    println!("full_lifecycle seed is {seed} ({crypto:?}, {net:?})");
 
     let _ = pretty_env_logger::try_init();
 
@@ -137,44 +232,35 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, bursty: bool) ->
     let listener_addr: SocketAddr = ([127, 0, 0, 1], 2224).into();
     let start = Instant::now();
 
-    // fault model: i.i.d. or correlated bursts, both seeded
-    let mut iid = RandomLossSimulation {
-        rng: StdRng::seed_from_u64(seed),
-        delay_dist: Normal::new(0.02, 0.004).unwrap(),
-        drop_dist: Bernoulli::new(BASE_LOSS).unwrap(),
-    };
-    let mut correlated = CorrelatedLossSimulation::new(
-        seed,
-        start,
-        BASE_LOSS,
-        0.2,
-        Duration::from_millis(50),
-        Duration::from_millis(30),
-        Duration::from_millis(300),
-    );
-    let mut schedule = move |now: Instant| {
-        if bursty {
-            correlated.next_packet_schedule(now)
-        } else {
-            iid.next_packet_schedule(now)
-        }
-    };
+    let mut schedule = fault_closure(seed, start, net);
 
     let mut network = NetworkSimulator::new(caller_addr, listener_addr);
 
-    // a real handshake over the same faulty network
-    let caller_settings = settings(seed, 1, crypto, start);
-    let starting_seqnum = ChaCha12Rng::seed_from_u64(seed ^ 3).gen();
-    let caller = Connect::new(
-        listener_addr,
-        caller_addr.ip(),
-        caller_settings,
-        None,
-        starting_seqnum,
-    );
-    let listener = Listen::new(settings(seed, 2, crypto, start), false);
-
-    let pair = establish(&mut network, &mut schedule, caller, listener, start);
+    // a real handshake over the same faulty network. Corruption can turn a
+    // conclusion's key material into a BadSecret rejection (indistinguishable
+    // from a wrong passphrase) — retry with fresh socket ids, like an
+    // application would
+    let mut attempt = 0u64;
+    let pair = loop {
+        let caller_settings = settings(seed, attempt * 4 + 1, crypto, start);
+        let starting_seqnum = ChaCha12Rng::seed_from_u64(seed ^ 3 ^ attempt).gen();
+        let caller = Connect::new(
+            listener_addr,
+            caller_addr.ip(),
+            caller_settings,
+            None,
+            starting_seqnum,
+        );
+        let listener = Listen::new(settings(seed, attempt * 4 + 2, crypto, start), false);
+        match establish(&mut network, &mut schedule, caller, listener, start) {
+            Ok(pair) => break pair,
+            Err(rejection) => {
+                println!("handshake attempt {attempt} rejected: {rejection:?}; retrying");
+                attempt += 1;
+                assert!(attempt < 10, "handshake rejected {attempt} times in a row");
+            }
+        }
+    };
 
     assert_eq!(
         pair.caller.settings.cipher.is_some(),
@@ -194,8 +280,9 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, bursty: bool) ->
         FaultModel {
             loss_rate: BASE_LOSS,
             reorder: true,
-            correlated: bursty,
-            ..Default::default()
+            correlated: net == Net::Bursty,
+            duplication: net == Net::DupCorrupt,
+            corruption: net == Net::DupCorrupt,
         },
     );
     params.early_tolerance += rtt;
@@ -242,6 +329,98 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, bursty: bool) ->
             report.summary.km_refresh_requests
         );
     }
+
+    report
+}
+
+/// A full-lifecycle run with `too_late_packet_drop = false` on both sides,
+/// negotiated through the real handshake. See
+/// [`full_lifecycle_tlpktdrop_off_stalls_d1`].
+fn do_stall_demo(seed: u64, packets: usize) -> Report {
+    println!("stall_demo seed is {seed}");
+
+    let _ = pretty_env_logger::try_init();
+
+    let caller_addr: SocketAddr = ([127, 0, 0, 1], 2222).into();
+    let listener_addr: SocketAddr = ([127, 0, 0, 1], 2224).into();
+    let start = Instant::now();
+
+    // the stall needs the sender's too-late drop (window max(1.25*latency, 1s))
+    // to fire before retransmission can succeed: a 1.5s one-way delay (3s RTT)
+    // guarantees every retransmission arrives after the drop window
+    let mut sim = RandomLossSimulation {
+        rng: StdRng::seed_from_u64(seed),
+        delay_dist: Normal::new(1.5, 0.2).unwrap(),
+        drop_dist: Bernoulli::new(0.04).unwrap(),
+    };
+    let mut schedule = move |now: Instant| PacketFate::from(sim.next_packet_schedule(now));
+
+    let mut caller_settings = settings(seed, 1, Crypto::None, start);
+    caller_settings.too_late_packet_drop = false;
+    let mut listener_settings = settings(seed, 2, Crypto::None, start);
+    listener_settings.too_late_packet_drop = false;
+
+    let starting_seqnum = ChaCha12Rng::seed_from_u64(seed ^ 3).gen();
+    let caller = Connect::new(
+        listener_addr,
+        caller_addr.ip(),
+        caller_settings,
+        None,
+        starting_seqnum,
+    );
+    let listener = Listen::new(listener_settings, false);
+
+    let mut network = NetworkSimulator::new(caller_addr, listener_addr);
+    let pair = establish(&mut network, &mut schedule, caller, listener, start)
+        .expect("plaintext i.i.d.-loss handshake should not be rejected");
+    assert!(
+        !pair.caller.settings.too_late_packet_drop,
+        "both sides disabled TLPKTDROP, so it must negotiate off"
+    );
+
+    let mut sender = DuplexConnection::new(pair.caller);
+    let mut receiver = DuplexConnection::new(pair.listener);
+
+    let rtt = sender.settings().rtt;
+    let mut params = EnvelopeParams::new(
+        sender.settings(),
+        start,
+        FaultModel {
+            loss_rate: 0.04,
+            reorder: true,
+            ..Default::default()
+        },
+    );
+    params.early_tolerance += rtt;
+    params.latency_tolerance += rtt;
+    let oracle = Oracle::new(params);
+
+    input_data_simulation(
+        pair.connected_at,
+        packets,
+        Duration::from_millis(10),
+        &mut network.sender,
+    );
+
+    let mut total_recvd = 0usize;
+    let report = drive(
+        &mut network,
+        &mut sender,
+        &mut receiver,
+        oracle,
+        &mut schedule,
+        start,
+        |_, _, _| total_recvd += 1,
+    );
+    // the configuration is outside the supported envelope, but it must not
+    // produce hard violations — only the D1 observation
+    report.assert_ok();
+
+    // the stall: delivery stops at the first unrecovered gap
+    assert!(
+        total_recvd < packets,
+        "expected the D1 stall to lose packets, but all {packets} arrived"
+    );
 
     report
 }

@@ -227,14 +227,27 @@ impl Ledger {
         }
     }
 
+    /// The send indices bound to sequence numbers in the modular range
+    /// `lo..=hi`. Sequence numbers wrap at 2^31, so a legitimate range can be
+    /// inverted in raw terms (`lo > hi`) — `BTreeMap::range` would panic on it.
+    pub fn send_indices_in_seq_range(&self, (lo, hi): (u32, u32)) -> Vec<usize> {
+        let halves = if lo <= hi {
+            [Some(lo..=hi), None]
+        } else {
+            [Some(lo..=u32::MAX), Some(0..=hi)]
+        };
+        halves
+            .into_iter()
+            .flatten()
+            .flat_map(|half| self.seq_to_send.range(half).map(|(_, index)| *index))
+            .collect()
+    }
+
     /// The send indices covered by any sender DropRequest range.
     pub fn drop_requested_send_indices(&self) -> Vec<usize> {
         let mut indices = Vec::new();
         for request in &self.drop_requests {
-            let (lo, hi) = request.range;
-            for (_, index) in self.seq_to_send.range(lo..=hi) {
-                indices.push(*index);
-            }
+            indices.extend(self.send_indices_in_seq_range(request.range));
         }
         indices.sort_unstable();
         indices.dedup();

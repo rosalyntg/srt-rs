@@ -109,9 +109,8 @@ pub(super) fn sender_drops_only_when_too_late(
     let slack = Duration::from_millis(100);
 
     for request in &ledger.drop_requests {
-        let (lo, hi) = request.range;
-        for (_, send_index) in ledger.seq_to_send.range(lo..=hi) {
-            let send = &ledger.sends[*send_index];
+        for send_index in ledger.send_indices_in_seq_range(request.range) {
+            let send = &ledger.sends[send_index];
             let age = request.at.saturating_duration_since(send.at) + slack;
             if age < window {
                 report.violation(
@@ -210,5 +209,55 @@ pub(super) fn tlpktdrop_off_is_a_stall(
                  this configuration is a known permanent-stall deviation in srt-rs"
             ),
         );
+    }
+}
+
+/// ## COMP-5 — Delivery-progress watchdog (HARD when TLPKTDROP is on)
+///
+/// With too-late packet drop enabled, a loss can stall delivery for at most
+/// the receiver's buffering latency plus the sender's drop window — after
+/// that, TLPKTDROP must skip the gap and the stream must move again
+/// (draft §4.6; srt-rs src/protocol/receiver/buffer.rs drop path). So for any
+/// two consecutive deliveries, the delivery-time gap may exceed the
+/// corresponding send-time gap by at most
+/// `latency + max(1.25×latency, 1s) + latency_tolerance + slack`.
+///
+/// A violation is a wedged receive path in a *supported* configuration — the
+/// D1 failure class (permanently undrainable slots), which in the
+/// unsupported `too_late_packet_drop = false` configuration is only observed
+/// by [`tlpktdrop_off_is_a_stall`]. This clause is the tripwire that catches
+/// any future regression with the same shape while the config is supported.
+pub(super) fn delivery_progress(params: &EnvelopeParams, ledger: &Ledger, report: &mut Report) {
+    if !params.too_late_packet_drop {
+        return;
+    }
+
+    let watchdog = params.latency
+        + (params.latency + params.latency / 4).max(Duration::from_secs(1))
+        + params.latency_tolerance
+        + params.quiescence_slack;
+
+    let mut previous: Option<(std::time::Instant, std::time::Instant)> = None;
+    for delivery in &ledger.deliveries {
+        let send_at = match delivery.send_index {
+            Some(index) => ledger.sends[index].at,
+            None => continue,
+        };
+        if let Some((prev_at, prev_send_at)) = previous {
+            let delivery_gap = delivery.at.saturating_duration_since(prev_at);
+            let send_gap = send_at.saturating_duration_since(prev_send_at);
+            if delivery_gap > send_gap + watchdog {
+                report.violation(
+                    Grade::Hard,
+                    Clause::Comp5,
+                    Some(delivery.at.saturating_duration_since(params.start)),
+                    format!(
+                        "delivery stalled for {delivery_gap:?} (send gap {send_gap:?}); \
+                         the watchdog bound is send gap + {watchdog:?}"
+                    ),
+                );
+            }
+        }
+        previous = Some((delivery.at, send_at));
     }
 }

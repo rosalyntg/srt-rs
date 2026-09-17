@@ -23,10 +23,15 @@ use log::debug;
 use srt_protocol::{
     connection::{Connection, Input},
     packet::*,
-    protocol::pending_connection::{connect::Connect, listen::Listen, ConnectionResult},
+    protocol::pending_connection::{
+        connect::Connect, listen::Listen, ConnectionReject, ConnectionResult,
+    },
 };
 
-use super::NetworkSimulator;
+use super::{
+    harness::{transmit, PacketFate},
+    NetworkSimulator,
+};
 
 const CONN_TICK_TIME: Duration = Duration::from_millis(100);
 const TIME_LIMIT: Duration = Duration::from_secs(30);
@@ -43,6 +48,11 @@ enum Entity {
     PendingCaller(Connect, Instant),
     PendingListener(Listen),
     Done(Option<Connection>),
+    /// The handshake was rejected — e.g. a corrupted conclusion's key
+    /// material is indistinguishable from a wrong passphrase (BadSecret).
+    /// The protocol is right to reject; the caller of [`establish`] decides
+    /// whether to retry like an application would.
+    Rejected(ConnectionReject),
 }
 
 impl Entity {
@@ -52,7 +62,7 @@ impl Entity {
         now: Instant,
         remote: SocketAddr,
         network: &mut NetworkSimulator,
-        schedule: &mut impl FnMut(Instant) -> Option<Instant>,
+        fate: &mut impl FnMut(Instant) -> PacketFate,
     ) {
         use ConnectionResult::*;
         let result = match self {
@@ -80,21 +90,22 @@ impl Entity {
                 }
             }
             Entity::Done(None) => unreachable!("entity already drained"),
+            Entity::Rejected(_) => NoAction,
         };
-        self.dispatch(result, now, network, schedule);
+        self.dispatch(result, now, network, fate);
     }
 
     fn handle_tick(
         &mut self,
         now: Instant,
         network: &mut NetworkSimulator,
-        schedule: &mut impl FnMut(Instant) -> Option<Instant>,
+        fate: &mut impl FnMut(Instant) -> PacketFate,
     ) {
         if let Entity::PendingCaller(connect, next_tick) = self {
             if now >= *next_tick {
                 *next_tick += CONN_TICK_TIME;
                 let result = connect.handle_tick(now);
-                self.dispatch(result, now, network, schedule);
+                self.dispatch(result, now, network, fate);
             }
         }
     }
@@ -104,15 +115,16 @@ impl Entity {
         result: ConnectionResult,
         now: Instant,
         network: &mut NetworkSimulator,
-        schedule: &mut impl FnMut(Instant) -> Option<Instant>,
+        fate: &mut impl FnMut(Instant) -> PacketFate,
     ) {
         use ConnectionResult::*;
-        let mut send = |packet: (Packet, SocketAddr)| match schedule(now) {
-            Some(release_at) => network.send(release_at, packet),
-            None => debug!("handshake packet dropped: {:?}", packet.0),
+        let mut send = |packet: (Packet, SocketAddr)| {
+            let fate = fate(now);
+            debug!("handshake packet fate {:?}: {:?}", fate, packet.0);
+            let _ = transmit(network, packet, &fate);
         };
         match result {
-            Reject(_, rejection) => panic!("handshake rejected: {rejection:?}"),
+            Reject(_, rejection) => *self = Entity::Rejected(rejection),
             SendPacket(packet) => send(packet),
             Connected(Some(packet), connection) => {
                 send(packet);
@@ -134,14 +146,16 @@ impl Entity {
 /// Run the handshake to completion over the simulated network.
 ///
 /// The caller occupies the network's `sender` peer, the listener its `receiver`
-/// peer (matching the roles the data phase will use).
+/// peer (matching the roles the data phase will use). `Err` means one side
+/// rejected (possible under corruption: a damaged conclusion's key material
+/// reads as a wrong passphrase) — the test retries like an application would.
 pub fn establish(
     network: &mut NetworkSimulator,
-    schedule: &mut impl FnMut(Instant) -> Option<Instant>,
+    fate: &mut impl FnMut(Instant) -> PacketFate,
     caller: Connect,
     listener: Listen,
     start: Instant,
-) -> EstablishedPair {
+) -> Result<EstablishedPair, ConnectionReject> {
     let mut caller = Entity::PendingCaller(caller, start);
     let mut listener = Entity::PendingListener(listener);
     let mut now = start;
@@ -158,8 +172,9 @@ pub fn establish(
                 .unwrap_or(now + Duration::from_secs(1));
             match network.sender.select_next_input(now, fallback) {
                 (time, Input::Packet(Ok((packet, from)))) => {
-                    caller.handle_packet(packet, time, from, network, schedule)
+                    caller.handle_packet(packet, time, from, network, fate)
                 }
+                (_, Input::Packet(Err(_))) => {} // corrupted-beyond-parsing datagram
                 (time, Input::Timer) => break time,
                 _ => unreachable!("only packets are scheduled during establishment"),
             }
@@ -170,22 +185,29 @@ pub fn establish(
                 .unwrap_or(now + Duration::from_secs(1));
             match network.receiver.select_next_input(now, fallback) {
                 (time, Input::Packet(Ok((packet, from)))) => {
-                    listener.handle_packet(packet, time, from, network, schedule)
+                    listener.handle_packet(packet, time, from, network, fate)
                 }
+                (_, Input::Packet(Err(_))) => {} // corrupted-beyond-parsing datagram
                 (time, Input::Timer) => break time,
                 _ => unreachable!("only packets are scheduled during establishment"),
             }
         };
 
-        caller.handle_tick(now, network, schedule);
-        listener.handle_tick(now, network, schedule);
+        caller.handle_tick(now, network, fate);
+        listener.handle_tick(now, network, fate);
 
         if let (Entity::Done(caller), Entity::Done(listener)) = (&mut caller, &mut listener) {
-            return EstablishedPair {
+            return Ok(EstablishedPair {
                 caller: caller.take().unwrap(),
                 listener: listener.take().unwrap(),
                 connected_at: now,
-            };
+            });
+        }
+        if let Entity::Rejected(rejection) = &caller {
+            return Err(*rejection);
+        }
+        if let Entity::Rejected(rejection) = &listener {
+            return Err(*rejection);
         }
 
         now = min(caller_time, listener_time);

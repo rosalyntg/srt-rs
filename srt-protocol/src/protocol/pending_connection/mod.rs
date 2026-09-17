@@ -53,7 +53,7 @@ pub enum AccessControlResponse {
     Dropped,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ConnectionReject {
     /// local rejected remote
     Rejecting(RejectReason),

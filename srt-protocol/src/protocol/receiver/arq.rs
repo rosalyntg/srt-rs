@@ -368,6 +368,10 @@ mod automatic_repeat_request_algorithm {
             init_seq_num,
             PacketCount(8192),
         );
+        // anchor the remote clock (three agreeing samples) so TSBPD releases
+        for _ in 0..3 {
+            let _ = arq.synchronize_clock(start, TimeStamp::MIN);
+        }
 
         assert_eq!(arq.on_full_ack_event(start), None);
         assert_eq!(arq.on_nak_event(start), None);
@@ -426,6 +430,10 @@ mod automatic_repeat_request_algorithm {
             init_seq_num,
             PacketCount(8192),
         );
+        // anchor the remote clock (three agreeing samples) so TSBPD releases
+        for _ in 0..3 {
+            let _ = arq.synchronize_clock(start, TimeStamp::MIN);
+        }
 
         assert_eq!(
             arq.handle_data_packet(
@@ -495,6 +503,10 @@ mod automatic_repeat_request_algorithm {
             init_seq_num,
             PacketCount(8192),
         );
+        // anchor the remote clock (three agreeing samples) so TSBPD releases
+        for _ in 0..3 {
+            let _ = arq.synchronize_clock(start, TimeStamp::MIN);
+        }
 
         let _ = arq.handle_data_packet(
             start,
@@ -538,6 +550,10 @@ mod automatic_repeat_request_algorithm {
             init_seq_num,
             PacketCount(8192),
         );
+        // anchor the remote clock (three agreeing samples) so TSBPD releases
+        for _ in 0..3 {
+            let _ = arq.synchronize_clock(start, TimeStamp::MIN);
+        }
 
         let _ = arq.handle_data_packet(
             start,
@@ -590,6 +606,10 @@ mod automatic_repeat_request_algorithm {
             init_seq_num,
             PacketCount(8192),
         );
+        // anchor the remote clock (three agreeing samples) so TSBPD releases
+        for _ in 0..3 {
+            let _ = arq.synchronize_clock(start, TimeStamp::MIN);
+        }
 
         let now = start;
         let _ = arq.handle_data_packet(

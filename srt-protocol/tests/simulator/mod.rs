@@ -123,6 +123,20 @@ impl NetworkSimulator {
         }
     }
 
+    /// Deliver a receive-side error (e.g. a parse failure from a corrupted
+    /// datagram) to the peer at `to`.
+    pub fn send_error(&mut self, release_at: Instant, to: SocketAddr, error: ReceivePacketError) {
+        if to == self.sender.addr() {
+            self.sender
+                .schedule_input(release_at, Input::Packet(Err(error)));
+        } else if to == self.receiver.addr() {
+            self.receiver
+                .schedule_input(release_at, Input::Packet(Err(error)));
+        } else {
+            error!("Dropping error for unknown destination {to}");
+        }
+    }
+
     pub fn send_lossy(
         &mut self,
         sim: &mut RandomLossSimulation,
