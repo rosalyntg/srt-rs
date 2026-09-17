@@ -15,6 +15,8 @@ use stream::KeyMaterialError;
 pub enum DecryptionError {
     // "Tried to decrypt but key was none"
     UnexpectedEncryptedPacket(DataPacket),
+    // an unencrypted data packet in a GCM stream: unauthenticated input
+    UnexpectedUnencryptedPacket(DataPacket),
     EncryptionFailure,
     DecryptionFailure,
 }
@@ -31,8 +33,16 @@ impl Decryption {
         use DecryptionError::*;
         let mut packet = packet;
         match (packet.encryption, &self.0) {
-            // unencrypted packets are accepted even when encryption is
-            // configured: this is how the peer without a passphrase sends
+            // under AEAD, every data packet must carry a verified tag: an
+            // unencrypted packet (KK=00) is unauthenticated input — accepting
+            // it would let a single flipped byte bypass GCM entirely
+            (DataEncryption::None, Some((stream_keys, _)))
+                if stream_keys.cipher() == CipherType::Gcm =>
+            {
+                Err(UnexpectedUnencryptedPacket(packet))
+            }
+            // otherwise unencrypted packets are accepted even when encryption
+            // is configured: this is how the peer without a passphrase sends
             // data when SRTO_ENFORCEDENCRYPTION is disabled
             (DataEncryption::None, _) => Ok((0, packet)),
             (DataEncryption::Even | DataEncryption::Odd, None) => {
@@ -334,6 +344,25 @@ mod tests {
 
         let packet = new_packet(DataEncryption::None);
         assert_eq!(with_keys(false).decrypt(packet.clone()), Ok((0, packet)));
+    }
+
+    #[test]
+    fn gcm_rejects_unencrypted_packets() {
+        // AEAD's whole point is integrity: accepting an unauthenticated
+        // plaintext data packet (KK=00) into a GCM stream would let a single
+        // flipped byte (clearing the KK bits) bypass tag verification entirely
+        let settings = CipherSettings::new_random(
+            &key_settings(),
+            &Default::default(),
+            CipherType::Gcm,
+            &mut test_rng(),
+        );
+        let decryption = Decryption::new(Some(settings));
+        let packet = data_packet(DataEncryption::None, "plaintext injection");
+        assert_eq!(
+            decryption.decrypt(packet.clone()),
+            Err(DecryptionError::UnexpectedUnencryptedPacket(packet))
+        );
     }
 
     #[test]

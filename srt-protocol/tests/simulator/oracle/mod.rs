@@ -226,6 +226,7 @@ impl Oracle {
         completeness::sender_drops_only_when_too_late(&self.params, &self.ledger, &mut self.report);
         completeness::lossless_delivery_is_exact(&self.params, &self.ledger, &mut self.report);
         completeness::tlpktdrop_off_is_a_stall(&self.params, &self.ledger, &mut self.report);
+        completeness::delivery_progress(&self.params, &self.ledger, &mut self.report);
         quiescence::closes_within_bound(&self.params, &self.ledger, &mut self.report);
         quiescence::shutdown_is_announced(&self.params, &self.ledger, &mut self.report);
         quiescence::idle_means_keepalives_only(&self.params, &self.ledger, &mut self.report);

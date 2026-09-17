@@ -163,15 +163,19 @@ impl Neg for TimeSpan {
     type Output = TimeSpan;
 
     fn neg(self) -> Self::Output {
-        Self(-self.0)
+        // i32::MIN would overflow; saturate like the other operators
+        Self(self.0.saturating_neg())
     }
 }
+
+// all TimeSpan arithmetic saturates: spans at the i32 limit (~±35.8 minutes)
+// are already degenerate, and wire-derived values must neither wrap nor panic
 
 impl Mul<i32> for TimeSpan {
     type Output = TimeSpan;
 
     fn mul(self, rhs: i32) -> Self::Output {
-        Self(self.0 * rhs)
+        Self(self.0.saturating_mul(rhs))
     }
 }
 
@@ -179,7 +183,7 @@ impl Mul<TimeSpan> for i32 {
     type Output = TimeSpan;
 
     fn mul(self, rhs: TimeSpan) -> Self::Output {
-        TimeSpan(self * rhs.0)
+        TimeSpan(self.saturating_mul(rhs.0))
     }
 }
 
@@ -195,7 +199,7 @@ impl Add<TimeSpan> for TimeSpan {
     type Output = TimeSpan;
 
     fn add(self, rhs: TimeSpan) -> Self::Output {
-        Self(self.0 + rhs.0)
+        Self(self.0.saturating_add(rhs.0))
     }
 }
 
@@ -203,7 +207,7 @@ impl Sub<TimeSpan> for TimeSpan {
     type Output = TimeSpan;
 
     fn sub(self, rhs: TimeSpan) -> Self::Output {
-        Self(self.0 - rhs.0)
+        Self(self.0.saturating_sub(rhs.0))
     }
 }
 
@@ -211,7 +215,7 @@ impl Add<Duration> for TimeSpan {
     type Output = TimeSpan;
 
     fn add(self, rhs: Duration) -> Self::Output {
-        Self(self.0 + rhs.as_micros() as i32)
+        Self(self.0.saturating_add(rhs.as_micros() as i32))
     }
 }
 
@@ -219,7 +223,7 @@ impl Sub<Duration> for TimeSpan {
     type Output = TimeSpan;
 
     fn sub(self, rhs: Duration) -> Self::Output {
-        Self(self.0 - rhs.as_micros() as i32)
+        Self(self.0.saturating_sub(rhs.as_micros() as i32))
     }
 }
 

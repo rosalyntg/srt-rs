@@ -96,6 +96,13 @@ impl StreamEncryptionKeys {
         let salt = Salt::try_from(key_material.salt.as_slice()).map_err(|_| InvalidSaltLength)?;
         let kek = KeyEncryptionKey::new(key_settings, &salt);
 
+        // a message with no key flags carries no keys at all (the parser then
+        // yields just the 8-byte wrap IV) — reject it before AES key unwrap,
+        // which requires at least one wrapped block
+        if (key_material.key_flags & (KeyFlags::EVEN | KeyFlags::ODD)).is_empty() {
+            return Err(NoKeys);
+        }
+
         if key_material.key_flags.bits().count_ones() as usize * key_settings.key_size.as_usize()
             + 8
             != key_material.wrapped_keys.len()
@@ -443,6 +450,26 @@ mod test {
         let res = StreamEncryptionKeys::unwrap_from(key_settings, &key_material);
 
         assert_matches!(res, Err(_));
+    }
+
+    #[test]
+    fn no_keys() {
+        // a single bit flip can zero the key-flags byte on the wire; the parser
+        // then yields a self-consistent message with 8 bytes of wrapped-key
+        // material and no keys, which must be rejected, not panic in aes_unwrap
+        let key_material = KeyingMaterialMessage {
+            pt: PacketType::KeyingMaterial,
+            key_flags: KeyFlags::empty(),
+            keki: 0,
+            cipher: CipherType::Ctr,
+            auth: Auth::None,
+            salt: b"\x00\x00\x00\x00\x00\x00\x00\x00\x85\x2c\x3c\xcd\x02\x65\x1a\x22"[..].into(),
+            wrapped_keys: b"\x11\xe8\xb0P\xfe\x99\x9f\xd5"[..].into(),
+        };
+
+        let res = StreamEncryptionKeys::unwrap_from(&key_settings(), &key_material);
+
+        assert_eq!(res, Err(KeyMaterialError::NoKeys));
     }
 
     #[test]

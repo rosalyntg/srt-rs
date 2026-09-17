@@ -131,7 +131,8 @@ impl SendBuffer {
         }
 
         if let Some(rtt) = rtt {
-            self.rtt = rtt;
+            // untrusted wire input: see Rtt::clamped
+            self.rtt = rtt.clamped();
         }
 
         if let Some(received_full_ack) = full_ack {
@@ -257,7 +258,13 @@ impl SendBuffer {
             rto_constant
         } else {
             // RTO = RexmitCount * (RTT + 4 * RTTVar + 2 * SYN) + SYN
-            entry.transmit_count * rto_constant + Timers::SYN
+            // saturating: a retransmission storm must back off, not overflow
+            TimeSpan::from_micros(
+                entry
+                    .transmit_count
+                    .saturating_mul(rto_constant.as_micros())
+                    .saturating_add(Timers::SYN.as_micros() as i32),
+            )
         };
         let _ = self
             .rto_queue
@@ -648,6 +655,73 @@ mod test {
 
     fn nak_retransmit_packet(n: u32) -> SenderAction {
         SenderAction::RetransmitNak(test_data_packet(n, true))
+    }
+
+    #[test]
+    fn hostile_nak_outside_window_is_never_added() {
+        // SeqNumber's modular Ord is only a lawful total order for values
+        // spanning less than half the sequence space; the lost list is a
+        // BTreeSet keyed on it. A corrupted or hostile NAK carrying far-away
+        // sequence numbers must therefore never be inserted — only entries
+        // inside the live send window [front, next_send) may be Added
+        use Loss::*;
+        let start = TimeStamp::MIN;
+        let mut buffer = SendBuffer::new(&new_settings());
+        for n in 0..4 {
+            let _ = buffer.push_data(test_data_packet(n, false));
+        }
+        let _ = buffer.next_snd_actions(start, 4, false).count();
+
+        let garbage = [
+            SeqNumber(1 << 29),
+            SeqNumber(1 << 30),
+            SeqNumber((1 << 31) - 1),
+        ];
+        for (loss, range) in buffer.add_to_loss_list(garbage.iter().collect()) {
+            assert_ne!(loss, Added, "{range:?} must not enter the lost list");
+        }
+        assert!(
+            !buffer.has_packets_to_send(),
+            "garbage NAK entries were inserted into the lost list"
+        );
+    }
+
+    #[test]
+    fn hostile_ack_rtt_is_clamped() {
+        // RTT mean/variance in an ACK are untrusted wire input: a corrupted or
+        // hostile ACK carrying huge values must not poison RTO arithmetic
+        // (4 * variance overflows i32 microseconds)
+        let start = TimeStamp::MIN;
+        let mut buffer = SendBuffer::new(&new_settings());
+        let _ = buffer.push_data(test_data_packet(0, false));
+        assert_eq!(
+            buffer.next_snd_actions(start, 1, false).collect::<Vec<_>>(),
+            vec![SenderAction::Send(test_data_packet(0, false))]
+        );
+
+        buffer
+            .update_largest_acked_seq_number(
+                SeqNumber(1),
+                None,
+                Some(Rtt::new(TimeSpan::MAX, TimeSpan::MAX)),
+            )
+            .unwrap();
+
+        let _ = buffer.push_data(test_data_packet(1, false));
+        assert!(buffer.send_packet(start, SeqNumber(1)).is_some());
+        assert!(buffer.send_packet(start, SeqNumber(1)).is_some());
+    }
+
+    #[test]
+    fn rto_saturates_after_many_retransmissions() {
+        // a retransmission storm (e.g. wire-corrupted NAKs re-requesting the
+        // same packet) must not overflow the linear RTO backoff into a panic
+        let start = TimeStamp::MIN;
+        let mut buffer = SendBuffer::new(&new_settings());
+        let _ = buffer.push_data(test_data_packet(0, false));
+        for _ in 0..150_000 {
+            assert!(buffer.send_packet(start, SeqNumber(0)).is_some());
+        }
     }
 
     #[test]

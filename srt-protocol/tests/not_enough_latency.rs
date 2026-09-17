@@ -90,7 +90,7 @@ fn do_not_enough_latency(seed: u64, packets: usize) -> Report {
         &mut sender,
         &mut receiver,
         oracle,
-        |now| simulation.next_packet_schedule(now),
+        |now| simulation.next_packet_schedule(now).into(),
         start,
         |_, _, by| {
             total_recvd += 1;
@@ -180,7 +180,7 @@ fn do_bursty_loss(seed: u64, packets: usize) -> Report {
         &mut sender,
         &mut receiver,
         oracle,
-        |now| simulation.next_packet_schedule(now),
+        |now| simulation.next_packet_schedule(now).into(),
         start,
         |_, _, _| total_recvd += 1,
     );

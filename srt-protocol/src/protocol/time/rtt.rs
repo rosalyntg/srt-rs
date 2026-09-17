@@ -41,6 +41,17 @@ impl Rtt {
         self.variance
     }
 
+    /// Clamp mean and variance into a sane range. RTT values carried in ACK
+    /// packets are untrusted wire input: corrupted or hostile values must not
+    /// poison RTO arithmetic (overflow) or `*_as_duration` (negative panic).
+    pub fn clamped(self) -> Self {
+        const MAX: TimeSpan = TimeSpan::from_micros(30_000_000);
+        Self {
+            mean: self.mean.clamp(TimeSpan::ZERO, MAX),
+            variance: self.variance.clamp(TimeSpan::ZERO, MAX),
+        }
+    }
+
     pub fn mean_as_duration(&self) -> Duration {
         Duration::from_micros(self.mean.as_micros().try_into().unwrap())
     }

@@ -63,6 +63,61 @@ fn stats() -> SocketStatistics {
     SocketStatistics::default()
 }
 
+/// A DropRequest whose modular range crosses the 2^31 sequence wrap point is
+/// inverted in raw u32 terms; the ledger must iterate it without panicking
+/// (`BTreeMap::range` panics on start > end).
+#[test]
+fn wrapped_drop_request_range_is_handled() {
+    let start = Instant::now();
+    let mut oracle = Oracle::new(params(start, lossy()));
+    let mut now = start;
+
+    let first_seq = (1u32 << 31) - 2; // two before the wrap: covers both halves
+    for i in 0..4u32 {
+        let payload = i.to_string().into_bytes();
+        now = start + Duration::from_millis(u64::from(i) * 10);
+        oracle.on_app_send(now, &Bytes::copy_from_slice(&payload));
+        let seq = (first_seq + i) & ((1 << 31) - 1);
+        oracle.on_wire_packet(
+            Side::Sender,
+            now,
+            &data_packet(seq, &payload),
+            WireFate::Dropped,
+        );
+    }
+
+    now += Duration::from_millis(5);
+    let drop_request = Packet::Control(ControlPacket {
+        timestamp: TimeStamp::MIN,
+        dest_sockid: SocketId(1),
+        control_type: ControlTypes::new_drop_request(
+            MsgNumber(0),
+            SeqNumber(first_seq)..SeqNumber(first_seq) + 4,
+        ),
+    });
+    oracle.on_wire_packet(
+        Side::Sender,
+        now,
+        &drop_request,
+        WireFate::Delivered {
+            at: now + Duration::from_millis(1),
+        },
+    );
+
+    oracle.on_app_send_closed(now);
+    oracle.on_closed(Side::Sender, now + Duration::from_millis(20));
+    oracle.on_closed(Side::Receiver, now + Duration::from_millis(30));
+
+    // the regression is a panic inside finish; the wrapped range must also
+    // actually account for all four sends (no Comp1 hard violation)
+    let report = oracle.finish(now + Duration::from_millis(40), &stats(), &stats());
+    assert_eq!(report.summary.drop_request_ranges, 1);
+    assert!(
+        !hard_clauses(&report).contains(&Clause::Comp1),
+        "wrapped DropRequest did not cover its sends: {report:?}"
+    );
+}
+
 /// A compliant little run: send N payloads, emit them, deliver them on time,
 /// shut down, close both sides. Returns (oracle, time cursor) before finish.
 fn compliant_run(start: Instant, count: u32, fault: FaultModel) -> (Oracle, Instant) {
@@ -291,4 +346,20 @@ fn invented_data_fires_qui_4() {
     );
     let report = oracle.finish(start, &stats(), &stats());
     assert!(hard_clauses(&report).contains(&Clause::Qui4));
+}
+
+#[test]
+fn delivery_stall_fires_comp_5() {
+    let start = Instant::now();
+    let mut oracle = Oracle::new(params(start, lossy()));
+    let first = Bytes::from_static(b"before the stall");
+    let second = Bytes::from_static(b"after the stall");
+    oracle.on_app_send(start, &first);
+    oracle.on_app_send(start + Duration::from_millis(10), &second);
+    oracle.on_app_deliver(start + LATENCY, start, &first);
+    // the second delivery arrives 30s later despite being sent 10ms apart:
+    // far beyond latency + drop window + tolerances
+    oracle.on_app_deliver(start + Duration::from_secs(30), start, &second);
+    let report = oracle.finish(start + Duration::from_secs(30), &stats(), &stats());
+    assert!(hard_clauses(&report).contains(&Clause::Comp5));
 }

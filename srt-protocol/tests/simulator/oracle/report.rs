@@ -42,6 +42,7 @@ pub enum Clause {
     Comp2,
     Comp3,
     Comp4,
+    Comp5,
     Qui1,
     Qui2,
     Qui3,
