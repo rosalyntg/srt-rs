@@ -53,6 +53,8 @@ pub struct WireCounts {
     pub shutdowns: u64,
     /// KeepAlive control packets emitted.
     pub keepalives: u64,
+    /// Mid-stream key-material refresh requests emitted (KMREQ).
+    pub km_refresh_requests: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +177,7 @@ impl Ledger {
                 }
             }
             PacketView::KeepAlive => counts.keepalives += 1,
+            PacketView::KeyRefreshRequest => counts.km_refresh_requests += 1,
             _ => {}
         }
     }

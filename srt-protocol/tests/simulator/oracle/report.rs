@@ -81,6 +81,7 @@ pub struct Summary {
     pub originals_emitted: u64,
     pub retransmits_emitted: u64,
     pub drop_request_ranges: usize,
+    pub km_refresh_requests: u64,
     pub max_latency_seen: Option<Duration>,
     pub min_latency_seen: Option<Duration>,
 }

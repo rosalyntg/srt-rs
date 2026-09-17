@@ -90,6 +90,10 @@ pub enum PacketView {
     Ack,
     Ack2,
     Nak,
+    /// A key-material refresh request (SRT extension KMREQ sent mid-stream)
+    KeyRefreshRequest,
+    /// A key-material refresh response (KMRSP)
+    KeyRefreshResponse,
     OtherControl,
 }
 
@@ -113,6 +117,12 @@ impl PacketView {
                 ControlTypes::Ack(_) => PacketView::Ack,
                 ControlTypes::Ack2(_) => PacketView::Ack2,
                 ControlTypes::Nak(_) => PacketView::Nak,
+                ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(_)) => {
+                    PacketView::KeyRefreshRequest
+                }
+                ControlTypes::Srt(SrtControlPacket::KeyRefreshResponse(_)) => {
+                    PacketView::KeyRefreshResponse
+                }
                 _ => PacketView::OtherControl,
             },
         }
