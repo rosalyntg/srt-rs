@@ -376,3 +376,49 @@ fn delivery_stall_fires_comp_5() {
     let report = oracle.finish(start + Duration::from_secs(30), &stats(), &stats());
     assert!(hard_clauses(&report).contains(&Clause::Comp5));
 }
+
+#[test]
+fn delivery_stall_fires_comp_5_without_tlpktdrop() {
+    // since the D1 fix, tlpktdrop=off is quasi-reliable: delivery may lag by
+    // retransmission rounds (16 × max(rtt, 1s) + latency + tolerances), but a
+    // wedge beyond that bound is a hard violation, no longer an observation
+    let start = Instant::now();
+    let mut p = params(start, lossy());
+    p.too_late_packet_drop = false;
+    let mut oracle = Oracle::new(p);
+    let first = Bytes::from_static(b"before the wedge");
+    let second = Bytes::from_static(b"after the wedge");
+    oracle.on_app_send(start, &first);
+    oracle.on_app_send(start + Duration::from_millis(10), &second);
+    oracle.on_app_deliver(start + LATENCY, start, &first);
+    // 60s ≫ 16 × 1s + latency + tolerances with mean_rtt_hint unset
+    oracle.on_app_deliver(start + Duration::from_secs(60), start, &second);
+    let report = oracle.finish(start + Duration::from_secs(60), &stats(), &stats());
+    assert!(hard_clauses(&report).contains(&Clause::Comp5));
+}
+
+#[test]
+fn drop_request_without_tlpktdrop_fires_comp_4() {
+    // abandoning data is exactly what the negotiated flag forbids: any
+    // DropRequest on a tlpktdrop=off connection is a hard violation
+    let start = Instant::now();
+    let mut p = params(start, lossy());
+    p.too_late_packet_drop = false;
+    let mut oracle = Oracle::new(p);
+    oracle.on_app_send(start, &Bytes::from_static(b"abandoned"));
+    let drop_request = Packet::Control(ControlPacket {
+        timestamp: TimeStamp::MIN,
+        dest_sockid: SocketId(1),
+        control_type: ControlTypes::new_drop_request(MsgNumber(0), SeqNumber(7)..SeqNumber(8)),
+    });
+    oracle.on_wire_packet(
+        Side::Sender,
+        start + Duration::from_secs(2),
+        &drop_request,
+        WireFate::Delivered {
+            at: start + Duration::from_secs(2),
+        },
+    );
+    let report = oracle.finish(start + Duration::from_secs(2), &stats(), &stats());
+    assert!(hard_clauses(&report).contains(&Clause::Comp4));
+}

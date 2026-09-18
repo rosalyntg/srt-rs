@@ -271,6 +271,13 @@ impl ReceiveBuffer {
         if !self.remote_clock.is_anchored() {
             return Ok(None);
         }
+
+        // slots a sender DropRequest abandoned can never be filled: draining
+        // past them is not a "too late drop" (they were counted when marked),
+        // so it happens regardless of too_late_packet_drop — without it, the
+        // buffer wedges on the first abandoned slot (deviation D1)
+        self.drain_leading_dropped();
+
         let timestamp = match self.front_ts() {
             Some(timestamp) => timestamp,
             None => return self.drop_too_late_packets(now),
@@ -299,6 +306,23 @@ impl ReceiveBuffer {
 
     fn front_ts(&mut self) -> Option<TimeStamp> {
         self.buffer.front()?.data_packet().map(|d| d.timestamp)
+    }
+
+    /// Slots at the front of the buffer that a DropRequest already abandoned.
+    fn leading_dropped(&self) -> usize {
+        self.buffer
+            .iter()
+            .take_while(|p| matches!(p, BufferPacket::Dropped(_)))
+            .count()
+    }
+
+    fn drain_leading_dropped(&mut self) {
+        let count = self.leading_dropped();
+        if count > 0 {
+            self.buffer.drain(0..count);
+            self.seqno0 += u32::try_from(count).unwrap();
+            self.recalculate_lrsn(0);
+        }
     }
 
     fn release_single_packet_message(&mut self, release_time: Instant) -> Option<(Instant, Bytes)> {
@@ -371,7 +395,10 @@ impl ReceiveBuffer {
             // driven by arriving packets, not by time passing
             return None;
         }
-        let front = self.buffer.front()?.data_packet()?;
+        // schedule past abandoned (Dropped) slots: pop_next_message drains
+        // them unconditionally, so the next actionable event belongs to the
+        // first packet behind them
+        let front = self.buffer.get(self.leading_dropped())?.data_packet()?;
         let release = self.remote_clock.instant_from(front.timestamp) + self.tsbpd_latency;
         if !front.message_loc.contains(PacketLocation::FIRST)
             || self.next_message_packet_count().is_some()
@@ -475,9 +502,13 @@ impl ReceiveBuffer {
     }
 
     fn next_message_packet_count(&self) -> Option<usize> {
-        let first = self.buffer.front()?.data_packet()?;
+        // ignore leading abandoned slots: pop_next_message drains them before
+        // using this count, and next_message_release_time schedules past them
+        let skip = self.leading_dropped();
+        let first = self.buffer.get(skip)?.data_packet()?;
         self.buffer
             .iter()
+            .skip(skip)
             // once stabilized in std, take_while & filter_map can be replaced with map_while
             .take_while(|p| p.in_message(first.message_number))
             .try_fold(MessagePacketCount::new(), |a, p| a.accumulate(p))?
@@ -1133,6 +1164,41 @@ mod receive_buffer {
             },
         );
         assert_eq!(buf.next_message_release_time(), None);
+    }
+
+    #[test]
+    fn dropped_slots_drain_without_tlpktdrop() {
+        // D1, receiver half: slots a sender DropRequest already abandoned can
+        // never be filled — draining past them is not a "too late drop", so
+        // it must work with too_late_packet_drop = false and release the
+        // complete message waiting behind them
+        let tsbpd = Duration::from_secs(2);
+        let start = Instant::now();
+        let init_seq_num = SeqNumber(5);
+
+        let mut buf = ReceiveBuffer::new(start, tsbpd, false, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
+
+        let _ = buf.push_packet(
+            start,
+            DataPacket {
+                seq_number: init_seq_num + 2,
+                message_loc: PacketLocation::ONLY,
+                payload: b"sole survivor"[..].into(),
+                ..basic_pack()
+            },
+        );
+        // the sender's DropRequest abandons the two lost leading packets
+        assert_eq!(buf.drop_packets(init_seq_num..init_seq_num + 2), 2);
+
+        // the message behind the abandoned slots is schedulable and releasable
+        assert_eq!(buf.next_message_release_time(), Some(start + tsbpd));
+        assert_eq!(
+            buf.pop_next_message(start + tsbpd),
+            Ok(Some((start, b"sole survivor"[..].into())))
+        );
+        // and the ACK position advances past the drained slots
+        assert_eq!(buf.next_ack_dsn(), init_seq_num + 3);
     }
 
     #[test]
