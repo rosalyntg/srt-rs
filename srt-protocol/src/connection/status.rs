@@ -105,11 +105,17 @@ impl ConnectionStatus {
         &mut self,
         now: Instant,
         receive_buffer_flushed: bool,
+        output_empty: bool,
         log_sockid: SocketId,
     ) -> bool {
         use Status::*;
         match self.receiver {
-            Shutdown(_) | Drain(_) if receive_buffer_flushed => {
+            // the graceful close must wait for queued control output: the
+            // peer-idle timeout queues a Shutdown packet in the same timer
+            // pass, and the io layer only pumps packets while the connection
+            // is open — closing here would silently drop it, leaving the
+            // peer to discover the close via its own ~40s orphan timeout
+            Shutdown(_) | Drain(_) if receive_buffer_flushed && output_empty => {
                 self.receiver = Closed;
                 self.connection = Closed;
                 info!("{log_sockid:?} reciever closed and flushed, connection is closed");

@@ -117,10 +117,11 @@ pub(super) fn closes_within_bound(params: &EnvelopeParams, ledger: &Ledger, repo
 /// The sender must emit at least one Shutdown control packet when winding down
 /// (src/connection/status.rs check_sender_shutdown emits it at the Shutdown→Drain
 /// edge; libsrt sends UMSG_SHUTDOWN from close, core.cpp:6801). Emission is what is
-/// checked — *arrival* is explicitly not guaranteed (N-1), and known deviation D15
-/// (receiver-drain close discarding queued output) could suppress emission on the
-/// receiving side's own teardown; a sighting there would surface here and should be
-/// re-graded to an observation referencing D15 if soak shows it.
+/// checked — *arrival* is explicitly not guaranteed (N-1). Deviation D15
+/// (receiver-drain close discarding queued output, which could have suppressed
+/// emission) is FIXED: every close path now drains the output queue first, so a
+/// queued Shutdown always reaches the wire — including the receiving side's own
+/// peer-idle-timeout Shutdown, which the D15 discard used to swallow entirely.
 pub(super) fn shutdown_is_announced(
     _params: &EnvelopeParams,
     ledger: &Ledger,

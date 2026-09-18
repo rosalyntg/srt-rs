@@ -281,6 +281,7 @@ impl DuplexConnection {
         if self.status.check_receive_close_timeout(
             now,
             self.receiver.is_flushed(),
+            self.output.is_empty(),
             self.settings.local_sockid,
         ) {
             self.receiver().on_close_timeout(now);
