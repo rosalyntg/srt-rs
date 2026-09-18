@@ -176,14 +176,17 @@ impl<'a> SenderContext<'a> {
         // 1) Add all sequence numbers carried in the NAK into the sender's loss list.
         for (loss, range) in self.sender.send_buffer.add_to_loss_list(nak) {
             //self.debug("nak", now, &(&loss, &range));
-            // TODO: figure out better statistics
             use Loss::*;
             match loss {
-                Ignored | Added => {
-                    self.stats.tx_loss_data += 1;
+                // packets newly reported lost (pktSndLossTotal counts packets,
+                // and re-reports of a loss already on the list do not count)
+                Added => {
+                    self.stats.tx_loss_data += u64::from(range.end - range.start);
                 }
+                Ignored => {}
                 Dropped => {
-                    self.stats.tx_dropped_data += 1;
+                    // already gone from the send buffer: if these packets were
+                    // dropped, tx_dropped_data counted them at the drop itself
 
                     // On a Live stream, where each packet is a message, just one NAK with
                     // a compressed packet loss interval of significant size (e.g. [1,
@@ -238,11 +241,15 @@ impl<'a> SenderContext<'a> {
                     self.stats.tx_retransmit_data += 1;
                     self.output.send_data(now, d);
                 }
-                RetransmitRto(d) => {
+                RetransmitRto(d) | RetransmitFlush(d) => {
                     self.stats.tx_retransmit_data += 1;
                     self.output.send_data(now, d);
                 }
-                Drop(_) => {}
+                // the sender's too-late drop: pktSndDropTotal counts the
+                // packets abandoned, once, at the moment they leave the buffer
+                Drop(range) => {
+                    self.stats.tx_dropped_data += u64::from(range.end - range.start);
+                }
                 WaitForInput => {
                     break;
                 }

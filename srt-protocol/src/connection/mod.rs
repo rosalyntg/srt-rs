@@ -231,8 +231,10 @@ impl DuplexConnection {
             }
             Err(error) => {
                 self.warn(now, "output", &error);
-                let dropped = error.too_late_packets.end - error.too_late_packets.start;
-                self.stats.rx_dropped_data += dropped as u64;
+                // only slots this drain newly abandons count: received slots
+                // are in rx_unique_data, DropRequest-marked slots were counted
+                // when marked (each undelivered packet counts exactly once)
+                self.stats.rx_dropped_data += error.never_received;
                 None
             }
             _ => None,
@@ -839,5 +841,273 @@ mod duplex_connection {
         }
 
         assert!(connection.is_open());
+    }
+
+    fn test_data(seq: u32, loc: PacketLocation, msg: u32, sent_elapsed: Duration) -> Packet {
+        Data(DataPacket {
+            seq_number: SeqNumber(seq),
+            message_loc: loc,
+            in_order_delivery: false,
+            encryption: DataEncryption::None,
+            retransmitted: false,
+            message_number: MsgNumber(msg),
+            timestamp: TimeStamp::MIN + sent_elapsed,
+            dest_sockid: local_sockid(),
+            payload: Bytes::from_static(b"stat"),
+        })
+    }
+
+    /// Run the timers and drain the output queue, like the event loop does.
+    fn pump(connection: &mut DuplexConnection, now: Instant) -> Vec<Packet> {
+        let _ = connection.check_timers(now);
+        let mut emitted = Vec::new();
+        while let Some((packet, _)) = connection.next_packet(now) {
+            emitted.push(packet);
+        }
+        emitted
+    }
+
+    /// D12: `rx_ack2_errors` counts ACK2s that match no outstanding full ACK —
+    /// failures, not successes.
+    #[test]
+    fn ack2_errors_count_failures_not_successes() {
+        let start = Instant::now();
+        let mut connection = DuplexConnection::new(new_connection(start));
+
+        // error case: an ACK2 for a full ACK this side never sent
+        let bogus = Control(ControlPacket {
+            timestamp: TimeStamp::MIN,
+            dest_sockid: local_sockid(),
+            control_type: Ack2(FullAckSeqNumber::INITIAL),
+        });
+        connection.handle_packet_input(start, Ok((bogus, remote_addr())));
+        assert_eq!(connection.statistics().rx_ack2, 1);
+        assert_eq!(
+            connection.statistics().rx_ack2_errors,
+            1,
+            "an unmatched ACK2 is the error case"
+        );
+
+        // success case: receive data, let the full-ACK timer fire, answer it
+        let mut now = start;
+        connection.handle_packet_input(
+            now,
+            Ok((
+                test_data(0, PacketLocation::ONLY, 0, Duration::ZERO),
+                remote_addr(),
+            )),
+        );
+        let mut sent_full_ack = None;
+        for _ in 0..5 {
+            now += 10 * MILLIS;
+            for packet in pump(&mut connection, now) {
+                if let Control(ControlPacket {
+                    control_type: Ack(Acknowledgement::Full(_, _, full_ack_seq)),
+                    ..
+                }) = packet
+                {
+                    sent_full_ack = Some(full_ack_seq);
+                }
+            }
+            if sent_full_ack.is_some() {
+                break;
+            }
+        }
+        let matching = Control(ControlPacket {
+            timestamp: TimeStamp::MIN,
+            dest_sockid: local_sockid(),
+            control_type: Ack2(sent_full_ack.expect("receiver should emit a full ACK")),
+        });
+        connection.handle_packet_input(now, Ok((matching, remote_addr())));
+        assert_eq!(connection.statistics().rx_ack2, 2);
+        assert_eq!(
+            connection.statistics().rx_ack2_errors,
+            1,
+            "a matched ACK2 is not an error"
+        );
+    }
+
+    /// D9: every packet the receiver abandons undelivered is counted in
+    /// `rx_dropped_data` exactly once, across all three abandonment paths
+    /// (DropRequest marking, too-late drain, and belated re-arrival), and
+    /// received-but-discarded packets are not counted as drops at all
+    /// (they were already counted as received).
+    #[test]
+    fn receiver_drops_count_each_undelivered_packet_once() {
+        let start = Instant::now();
+        let mut connection = DuplexConnection::new(new_connection(start));
+        let mut now = start;
+
+        // anchor the receiver's remote clock (plausible first control sample)
+        let keepalive = Control(ControlPacket {
+            timestamp: TimeStamp::MIN,
+            dest_sockid: local_sockid(),
+            control_type: KeepAlive,
+        });
+        connection.handle_packet_input(now, Ok((keepalive, remote_addr())));
+
+        // slots: Received(0), Lost(1), Lost(2), Received(3)
+        connection.handle_packet_input(
+            now,
+            Ok((
+                test_data(0, PacketLocation::ONLY, 0, Duration::ZERO),
+                remote_addr(),
+            )),
+        );
+        connection.handle_packet_input(
+            now,
+            Ok((
+                test_data(3, PacketLocation::ONLY, 3, Duration::from_millis(10)),
+                remote_addr(),
+            )),
+        );
+
+        // the sender abandons seq 2: Lost(2) -> Dropped(2), counted now
+        let drop_request = Control(ControlPacket {
+            timestamp: TimeStamp::MIN,
+            dest_sockid: local_sockid(),
+            control_type: ControlTypes::new_drop_request(MsgNumber(2), SeqNumber(2)..SeqNumber(3)),
+        });
+        connection.handle_packet_input(now, Ok((drop_request, remote_addr())));
+        assert_eq!(connection.statistics().rx_dropped_data, 1);
+
+        // 0 releases at its play time; the gap blocks everything else
+        now += TSBPD + Duration::from_millis(5);
+        assert!(connection.next_data(now).is_some(), "0 must deliver");
+        assert_eq!(connection.next_data(now), None);
+        assert_eq!(connection.statistics().rx_dropped_data, 1);
+
+        // once Received(3) ages past the tolerance the drain covers
+        // Lost(1) + Dropped(2) + Received(3). Only Lost(1) is newly abandoned:
+        // Dropped(2) was counted at the DropRequest, and Received(3) was
+        // admitted (it is in rx_unique_data, not a drop)
+        now += Duration::from_millis(15);
+        assert_eq!(connection.next_data(now), None);
+        assert_eq!(
+            connection.statistics().rx_dropped_data,
+            2,
+            "seq 1 and seq 2 each count exactly once; received seq 3 is not a drop"
+        );
+
+        // a belated copy of seq 1 arrives: belated, not another drop
+        connection.handle_packet_input(
+            now,
+            Ok((
+                test_data(1, PacketLocation::ONLY, 1, Duration::ZERO),
+                remote_addr(),
+            )),
+        );
+        assert_eq!(connection.statistics().rx_belated_data, 1);
+        assert_eq!(connection.statistics().rx_dropped_data, 2);
+
+        // a received FIRST-only fragment (message never completes) is
+        // discarded by the drain without blocking the fresher packet behind
+        // it; the fragment was received -- not a drop
+        let sent = now - start;
+        connection.handle_packet_input(
+            now,
+            Ok((test_data(4, PacketLocation::FIRST, 4, sent), remote_addr())),
+        );
+        connection.handle_packet_input(
+            now,
+            Ok((
+                test_data(5, PacketLocation::ONLY, 5, sent + Duration::from_millis(10)),
+                remote_addr(),
+            )),
+        );
+        now = start + sent + TSBPD + Duration::from_millis(7);
+        assert_eq!(
+            connection.next_data(now),
+            None,
+            "fragment drain releases nothing"
+        );
+        now += Duration::from_millis(10);
+        assert!(
+            connection.next_data(now).is_some(),
+            "5 must deliver past the fragment"
+        );
+        assert_eq!(
+            connection.statistics().rx_dropped_data,
+            2,
+            "a received-but-discarded fragment is not a drop"
+        );
+    }
+
+    /// D10: `tx_loss_data` counts packets newly reported lost, not NAK ranges,
+    /// and periodic re-reports of the same loss do not count again.
+    #[test]
+    fn nak_loss_counts_packets_not_ranges() {
+        let start = Instant::now();
+        let mut connection = DuplexConnection::new(new_connection(start));
+        let mut now = start;
+
+        for _ in 0..5 {
+            connection.handle_data_input(now, Some((now, Bytes::from_static(b"stat"))));
+            now += SND;
+            let _ = pump(&mut connection, now);
+        }
+        assert_eq!(connection.statistics().tx_unique_data, 5);
+
+        let nak = |seqs: &[u32]| {
+            Control(ControlPacket {
+                timestamp: TimeStamp::MIN,
+                dest_sockid: local_sockid(),
+                control_type: Nak(seqs.iter().map(|s| SeqNumber(*s)).collect()),
+            })
+        };
+
+        // one NAK, one range, three packets
+        connection.handle_packet_input(now, Ok((nak(&[1, 2, 3]), remote_addr())));
+        assert_eq!(
+            connection.statistics().tx_loss_data,
+            3,
+            "three packets were reported lost"
+        );
+
+        // a periodic NAK re-reporting the same loss adds nothing
+        connection.handle_packet_input(now, Ok((nak(&[1, 2, 3]), remote_addr())));
+        assert_eq!(
+            connection.statistics().tx_loss_data,
+            3,
+            "re-reported losses must not count again"
+        );
+    }
+
+    /// D11: sender too-late drops count the dropped packets in
+    /// `tx_dropped_data` (once, at the drop); stale NAKs answered with a
+    /// DropRequest do not count again.
+    #[test]
+    fn sender_too_late_drops_are_counted_once() {
+        let start = Instant::now();
+        let mut connection = DuplexConnection::new(new_connection(start));
+        let mut now = start;
+
+        for _ in 0..5 {
+            connection.handle_data_input(now, Some((now, Bytes::from_static(b"stat"))));
+            now += SND;
+            let _ = pump(&mut connection, now);
+        }
+        assert_eq!(connection.statistics().tx_unique_data, 5);
+        assert_eq!(connection.statistics().tx_dropped_data, 0);
+
+        // jump past the drop window: max(1.25 × latency, 1s) = 1.25s
+        now += Duration::from_millis(1300);
+        let _ = pump(&mut connection, now);
+        assert_eq!(
+            connection.statistics().tx_dropped_data,
+            5,
+            "all five unacknowledged packets were dropped too-late"
+        );
+
+        // a stale NAK for already-dropped packets answers with a DropRequest
+        // but counts nothing new
+        let stale_nak = Control(ControlPacket {
+            timestamp: TimeStamp::MIN,
+            dest_sockid: local_sockid(),
+            control_type: Nak([SeqNumber(0), SeqNumber(1)].iter().collect()),
+        });
+        connection.handle_packet_input(now, Ok((stale_nak, remote_addr())));
+        assert_eq!(connection.statistics().tx_dropped_data, 5);
+        assert_eq!(connection.statistics().tx_loss_data, 0);
     }
 }

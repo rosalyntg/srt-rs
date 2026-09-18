@@ -96,17 +96,14 @@ pub(super) fn data_counts_match_wire(
 ///
 /// The libsrt identity V-1 (`sentUnique = sent − retrans`, statistics.md:145)
 /// restated against ground truth: `tx_unique_data` must equal the originals
-/// (retransmitted-flag clear) the wire saw. Note `tx_unique_data` increments at
-/// enqueue, not egress (src/protocol/sender/mod.rs). Deviation **D15** (a
-/// receive-drain close marking the connection Closed with the output queue
-/// still populated, discarding an enqueued-but-never-emitted packet) is FIXED:
-/// `check_receive_close_timeout` now requires the output queue to drain before
-/// the graceful close. The one remaining legitimate overcount is the sender's
-/// own too-late drop (TLPKTDROP), which can discard a packet that was enqueued
-/// but never transmitted (see QUI-4 and deviation D11) — every such drop also
-/// produces a DropRequest on the wire. An overcount without any DropRequest is
-/// therefore a hard violation; with DropRequests present it is reported as a
-/// D11 observation. An undercount is always a hard violation.
+/// (retransmitted-flag clear) the wire saw, exactly. The two historical
+/// overcount paths are both closed: the D15 discard-at-close is fixed
+/// (`check_receive_close_timeout` drains the output queue before the graceful
+/// close), and the sender's too-late drop removes packets from the send
+/// buffer *before* the Send action, so an un-transmitted packet never
+/// increments `tx_unique_data` in the first place (its drop counts in
+/// `tx_dropped_data` instead — D11, fixed). Any mismatch in either direction
+/// is a hard violation.
 pub(super) fn unique_counts_match_originals(
     _params: &EnvelopeParams,
     ledger: &Ledger,
@@ -115,7 +112,7 @@ pub(super) fn unique_counts_match_originals(
 ) {
     let stat = sender.tx_unique_data;
     let wire = ledger.wire.sender.originals;
-    if stat < wire {
+    if stat != wire {
         report.violation(
             Grade::Hard,
             Clause::Con3,
@@ -124,31 +121,6 @@ pub(super) fn unique_counts_match_originals(
                 "sender tx_unique_data = {stat}, but the wire saw {wire} original data packets"
             ),
         );
-    } else if stat > wire {
-        if ledger.drop_requests.is_empty() {
-            report.violation(
-                Grade::Hard,
-                Clause::Con3,
-                None,
-                format!(
-                    "sender tx_unique_data = {stat} exceeds the {wire} originals on the wire \
-                     with no DropRequest to account for the difference: {} packet(s) were \
-                     enqueued but never emitted (the D15 discard-at-close is fixed; this \
-                     should no longer happen)",
-                    stat - wire
-                ),
-            );
-        } else {
-            report.observe(
-                "D11",
-                format!(
-                    "tx_unique_data = {stat} exceeds the {wire} originals on the wire: \
-                     {} packet(s) were enqueued but dropped too-late before first \
-                     transmission",
-                    stat - wire
-                ),
-            );
-        }
     }
 }
 
@@ -178,14 +150,25 @@ pub(super) fn received_matches_delivered(
     }
 }
 
-/// ## CON-5 — The cross-side delivery law, reported not asserted (SOFT/observation)
+/// ## CON-5 — The cross-side delivery law (CONDITIONAL HARD on overcount)
 ///
 /// libsrt V-4: every uniquely sent packet is either delivered-unique or dropped —
-/// `pktRecvUniqueTotal + pktRcvDropTotal ≈ pktSentUniqueTotal`. In srt-rs the exact
-/// identity is corrupted by known deviations **D9** (`rx_dropped_data` has three
-/// increment sites and double-counts DropRequest + TLPKTDROP overlap) and **D11**
-/// (sender-side too-late drops increment nothing), so the delta is reported as an
-/// observation for trend-watching rather than asserted.
+/// `pktRecvUniqueTotal + pktRcvDropTotal ≈ pktSentUniqueTotal`. With deviations
+/// D9 (double-counted receiver drops) and D11 (uncounted sender drops) fixed,
+/// each first-copy admission increments exactly one of `rx_unique_data` /
+/// `rx_retransmit_data` (srt-rs splits recovered first-copies into the latter —
+/// deviation **D22**, so the law sums both), and each never-delivered sequence
+/// number the receiver learns about increments `rx_dropped_data` exactly once
+/// (at DropRequest marking or at the too-late drain, whichever first).
+///
+/// Therefore `rx_unique + rx_retransmit + rx_dropped ≤ tx_unique` must hold:
+/// an overcount means a packet was counted twice (the D9 bug class) and is a
+/// **hard** violation. A shortfall is legitimate — the receiver cannot count
+/// what it never learns about — and is reported as an observation. Documented
+/// error terms for the shortfall:
+/// - originals still in flight (or lost) when the receiver closed,
+/// - tail losses never followed by a later packet (no gap ⇒ no loss record),
+/// - an orphaned receiver's close clears the buffer without draining it.
 pub(super) fn cross_side_delivery_law(
     _params: &EnvelopeParams,
     _ledger: &Ledger,
@@ -193,15 +176,25 @@ pub(super) fn cross_side_delivery_law(
     receiver: &SocketStatistics,
     report: &mut Report,
 ) {
-    let lhs = receiver.rx_unique_data + receiver.rx_dropped_data;
+    let lhs = receiver.rx_unique_data + receiver.rx_retransmit_data + receiver.rx_dropped_data;
     let rhs = sender.tx_unique_data;
-    if lhs != rhs {
-        report.observe(
-            "CON-5/D9/D11",
+    if lhs > rhs {
+        report.violation(
+            Grade::Hard,
+            Clause::Con5,
+            None,
             format!(
-                "rx_unique_data + rx_dropped_data = {lhs} vs tx_unique_data = {rhs} \
-                 (delta {}; exact identity not assertable due to D9/D11)",
-                lhs as i64 - rhs as i64
+                "rx_unique + rx_retransmit + rx_dropped = {lhs} exceeds \
+                 tx_unique_data = {rhs}: some packet was counted twice"
+            ),
+        );
+    } else if lhs < rhs {
+        report.observe(
+            "CON-5",
+            format!(
+                "rx_unique + rx_retransmit + rx_dropped = {lhs} vs tx_unique_data = {rhs} \
+                 (shortfall {}: in-flight tail, unheard tail losses, or orphan close)",
+                rhs - lhs
             ),
         );
     }
@@ -212,16 +205,17 @@ pub(super) fn cross_side_delivery_law(
 /// The following reference identities are **deliberately not asserted** against
 /// srt-rs statistics; each is blocked by a known deviation (module-level table):
 ///
-/// - `rx_dropped_data` exactness — **D9** (triple-sourced, double-counts).
-/// - `tx_loss_data` / `tx_dropped_data` per-packet semantics — **D10** (they count
-///   coalesced NAK *ranges*, not packets, src/protocol/sender/mod.rs).
-/// - sender too-late drops in any counter — **D11** (uncounted,
-///   src/protocol/sender/mod.rs `SenderAction::Drop(_) => {}`).
-/// - `rx_ack2_errors` — **D12** (incremented on *success*, inverted).
-/// - the ten permanently-zero fields (rx_loss_bytes, tx_retransmit_bytes,
-///   tx_unique_bytes, rx_belated_*, rx_acknowledged_data/bytes,
-///   tx_buffer_time, tx/rx_buffer_available_bytes) — never written.
+/// - `rx_unique_data` as libsrt `pktRecvUniqueTotal` — **D22**: recovered
+///   first-copies count in `rx_retransmit_data` instead; CON-5 sums both.
+/// - the permanently-zero fields (rx_loss_bytes, tx_retransmit_bytes,
+///   tx_unique_bytes, rx_belated_time, rx_acknowledged_data/bytes,
+///   tx_buffer_time, tx/rx_buffer_available_bytes) — never written. With the
+///   D9 fix `rx_dropped_bytes` joined this list: the payload sizes of
+///   never-received packets are unknowable without libsrt's estimation
+///   heuristic (a future slice may add one).
 ///
-/// If any of these begins to reconcile, the deviation was fixed: update the table
-/// and promote the identity to an asserted clause.
+/// Fixed and since asserted: D9/D11 (CON-5), D10 (`tx_loss_data` /
+/// `tx_dropped_data` count packets, re-reports excluded), D12
+/// (`rx_ack2_errors` counts unmatched ACK2s). If a remaining entry begins to
+/// reconcile, the deviation was fixed: update the table and promote it.
 pub(super) fn explicit_non_assertions(_params: &EnvelopeParams, _report: &mut Report) {}

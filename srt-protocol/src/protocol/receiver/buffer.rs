@@ -162,6 +162,12 @@ impl MessagePacketCount {
 pub struct MessageError {
     pub too_late_packets: Range<SeqNumber>,
     pub delay: TimeSpan,
+    /// How many of the abandoned slots were never received and not already
+    /// abandoned by a DropRequest — the packets this drain newly discovers to
+    /// be undeliverable. This is the `rx_dropped_data` increment: received
+    /// slots in the range were counted at admission (`rx_unique_data`), and
+    /// `Dropped` slots were counted when the DropRequest marked them.
+    pub never_received: u64,
 }
 
 #[derive(Debug)]
@@ -559,6 +565,13 @@ impl ReceiveBuffer {
         let end_packet = last_seq_number + 1;
         let drop_count = end_packet.saturating_sub(begin_packet);
 
+        let never_received = self
+            .buffer
+            .iter()
+            .take(drop_count as usize)
+            .filter(|slot| matches!(slot, BufferPacket::Lost(_)))
+            .count() as u64;
+
         self.seqno0 = end_packet;
         self.buffer.drain(0..drop_count);
         self.recalculate_lrsn(0);
@@ -566,6 +579,7 @@ impl ReceiveBuffer {
         Err(MessageError {
             delay: TimeSpan::from_interval(first_packet_time + self.tsbpd_latency, now),
             too_late_packets: begin_packet..end_packet,
+            never_received,
         })
     }
 
@@ -725,7 +739,8 @@ mod receive_buffer {
             buf.pop_next_message(start + tsbpd * 2),
             Err(MessageError {
                 too_late_packets: SeqNumber(0)..SeqNumber(3),
-                delay: TimeSpan::from_millis(2_000)
+                delay: TimeSpan::from_millis(2_000),
+                never_received: 1 // only slot 1 was never received
             })
         );
     }
@@ -1012,7 +1027,8 @@ mod receive_buffer {
             buf.pop_next_message(now),
             Err(MessageError {
                 too_late_packets: SeqNumber(0)..SeqNumber(2),
-                delay: TimeSpan::from_millis(5)
+                delay: TimeSpan::from_millis(5),
+                never_received: 1 // slot 0 was never received; slot 1 arrived late
             })
         );
         assert_eq!(buf.next_ack_dsn(), SeqNumber(2));

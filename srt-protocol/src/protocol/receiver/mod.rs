@@ -165,10 +165,15 @@ impl<'a> ReceiverContext<'a> {
             Err(e) => {
                 use DataPacketError::*;
                 match e {
-                    BufferFull { .. } | PacketTooEarly { .. } | PacketTooLate { .. } => {
-                        self.stats.rx_dropped_data += 1;
-                        self.stats.rx_dropped_bytes += bytes;
+                    // the slot was already released or abandoned (and counted
+                    // then, if it counted at all): this copy is merely late
+                    PacketTooLate { .. } => {
+                        self.stats.rx_belated_data += 1;
                     }
+                    // discarded on arrival, but the slot stays lost: it is
+                    // either recovered by a retransmission or counted once in
+                    // rx_dropped_data when the receiver abandons it
+                    BufferFull { .. } | PacketTooEarly { .. } => {}
                     DecryptionError(_) => {
                         self.stats.rx_decrypt_errors += 1;
                         self.stats.rx_decrypt_error_bytes += bytes;
@@ -181,11 +186,10 @@ impl<'a> ReceiverContext<'a> {
 
     pub fn handle_ack2_packet(&mut self, now: Instant, seq_num: FullAckSeqNumber) {
         self.stats.rx_ack2 += 1;
-        let rtt = self.receiver.arq.handle_ack2_packet(now, seq_num);
-        if let Some(rtt) = rtt {
-            self.timers.update_rtt(rtt);
-            //self.warn("ack not found", now, &seq_num);
-            self.stats.rx_ack2_errors += 1;
+        match self.receiver.arq.handle_ack2_packet(now, seq_num) {
+            Some(rtt) => self.timers.update_rtt(rtt),
+            // an ACK2 that matches no outstanding full ACK is the error case
+            None => self.stats.rx_ack2_errors += 1,
         }
     }
 

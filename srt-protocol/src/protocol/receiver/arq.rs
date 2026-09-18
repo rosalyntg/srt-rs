@@ -414,7 +414,8 @@ mod automatic_repeat_request_algorithm {
             arq.pop_next_message(start + Duration::from_secs(10)),
             Err(MessageError {
                 too_late_packets: SeqNumber(5)..SeqNumber(9),
-                delay: TimeSpan::from_millis(8_000)
+                delay: TimeSpan::from_millis(8_000),
+                never_received: 2 // lost slots 6 and 7; 5 and 8 were received
             })
         );
     }
@@ -652,7 +653,8 @@ mod automatic_repeat_request_algorithm {
             arq.pop_next_message(now),
             Err(MessageError {
                 too_late_packets: SeqNumber(5)..SeqNumber(10),
-                delay: TimeSpan::from_millis(10)
+                delay: TimeSpan::from_millis(10),
+                never_received: 3 // lost slots 6, 7, 8; 5 and 9 were received
             })
         );
         assert_eq!(arq.on_nak_event(now), None);
