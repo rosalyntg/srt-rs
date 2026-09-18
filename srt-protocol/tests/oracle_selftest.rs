@@ -286,7 +286,7 @@ fn stats_mismatch_fires_con_clauses() {
     let (mut sender, mut receiver) = matching_stats(5);
     sender.tx_all_packets += 1; // phantom emission
     sender.tx_data += 2;
-    sender.tx_unique_data = 2; // undercount (overcount is a D15 observation)
+    sender.tx_unique_data = 2; // undercount
     receiver.rx_data += 3;
     let report = oracle.finish(now, &sender, &receiver);
     let clauses = hard_clauses(&report);
@@ -294,6 +294,19 @@ fn stats_mismatch_fires_con_clauses() {
     assert!(clauses.contains(&Clause::Con2), "{clauses:?}");
     assert!(clauses.contains(&Clause::Con3), "{clauses:?}");
     assert!(clauses.contains(&Clause::Con4), "{clauses:?}");
+}
+
+/// With D15 fixed, a `tx_unique_data` overcount that no DropRequest accounts
+/// for means a packet was enqueued but never emitted — a hard CON-3 violation,
+/// no longer a tolerated discard-at-close observation.
+#[test]
+fn unaccounted_enqueue_overcount_fires_con_3() {
+    let start = Instant::now();
+    let (oracle, now) = compliant_run(start, 5, lossy());
+    let (mut sender, receiver) = matching_stats(5);
+    sender.tx_unique_data += 1; // enqueued, never on the wire, no DropRequest
+    let report = oracle.finish(now, &sender, &receiver);
+    assert!(hard_clauses(&report).contains(&Clause::Con3), "{report:?}");
 }
 
 #[test]

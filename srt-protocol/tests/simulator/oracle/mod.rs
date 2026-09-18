@@ -60,7 +60,7 @@
 //! | D10 | `tx_loss_data`/`tx_dropped_data` count NAK ranges, not packets | CON-6 non-assertion |
 //! | D11 | sender too-late drops increment no statistic | CON-5/CON-6 |
 //! | D12 | `rx_ack2_errors` increments on success (inverted) | CON-6 non-assertion |
-//! | D15 | receiver-drain close may discard queued output (incl. Shutdown) | QUI-2 watches; re-grade on sighting |
+//! | D15 | ~~receiver-drain close may discard queued output (incl. Shutdown)~~ **FIXED**: close now drains the output queue first (`check_receive_close_timeout` takes `output_empty`; regression: `tests/shutdown_flush.rs`) | CON-3 overcount is now HARD absent DropRequests |
 //! | D17 | `in_order_delivery` flag and `SRTO_LOSSMAXTTL` wired but inert | no clause depends on them |
 //! | D20 | ten statistics fields permanently zero | CON-6 non-assertion list |
 //!

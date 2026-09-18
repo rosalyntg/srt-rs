@@ -97,12 +97,16 @@ pub(super) fn data_counts_match_wire(
 /// The libsrt identity V-1 (`sentUnique = sent − retrans`, statistics.md:145)
 /// restated against ground truth: `tx_unique_data` must equal the originals
 /// (retransmitted-flag clear) the wire saw. Note `tx_unique_data` increments at
-/// enqueue, not egress (src/protocol/sender/mod.rs), and known deviation **D15**
-/// (a receive-drain close marks the connection Closed without requiring the
-/// output queue to be empty, src/connection/status.rs) can discard an
-/// enqueued-but-never-emitted packet at close. The statistic therefore may
-/// legitimately exceed the wire count by the discarded packets — reported as a
-/// D15 observation — but may never undercount it.
+/// enqueue, not egress (src/protocol/sender/mod.rs). Deviation **D15** (a
+/// receive-drain close marking the connection Closed with the output queue
+/// still populated, discarding an enqueued-but-never-emitted packet) is FIXED:
+/// `check_receive_close_timeout` now requires the output queue to drain before
+/// the graceful close. The one remaining legitimate overcount is the sender's
+/// own too-late drop (TLPKTDROP), which can discard a packet that was enqueued
+/// but never transmitted (see QUI-4 and deviation D11) — every such drop also
+/// produces a DropRequest on the wire. An overcount without any DropRequest is
+/// therefore a hard violation; with DropRequests present it is reported as a
+/// D11 observation. An undercount is always a hard violation.
 pub(super) fn unique_counts_match_originals(
     _params: &EnvelopeParams,
     ledger: &Ledger,
@@ -121,14 +125,30 @@ pub(super) fn unique_counts_match_originals(
             ),
         );
     } else if stat > wire {
-        report.observe(
-            "D15",
-            format!(
-                "tx_unique_data = {stat} exceeds the {wire} originals on the wire: \
-                 {} packet(s) were enqueued but discarded when the connection closed",
-                stat - wire
-            ),
-        );
+        if ledger.drop_requests.is_empty() {
+            report.violation(
+                Grade::Hard,
+                Clause::Con3,
+                None,
+                format!(
+                    "sender tx_unique_data = {stat} exceeds the {wire} originals on the wire \
+                     with no DropRequest to account for the difference: {} packet(s) were \
+                     enqueued but never emitted (the D15 discard-at-close is fixed; this \
+                     should no longer happen)",
+                    stat - wire
+                ),
+            );
+        } else {
+            report.observe(
+                "D11",
+                format!(
+                    "tx_unique_data = {stat} exceeds the {wire} originals on the wire: \
+                     {} packet(s) were enqueued but dropped too-late before first \
+                     transmission",
+                    stat - wire
+                ),
+            );
+        }
     }
 }
 
