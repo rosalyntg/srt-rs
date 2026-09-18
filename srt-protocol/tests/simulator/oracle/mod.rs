@@ -52,8 +52,8 @@
 //!
 //! | Id | Symptom | Oracle behavior |
 //! |---|---|---|
-//! | D1 | `too_late_packet_drop=false` permanently stalls (sender still drops; receiver `Dropped` slots never drain) | config treated as unsupported; [`completeness::tlpktdrop_off_is_a_stall`] observes |
-//! | D2 | sender too-late drop ignores the negotiated TLPKTDROP flag | folded into COMP-2's window check |
+//! | D1 | ~~`too_late_packet_drop=false` permanently stalls~~ **fixed**: sender drop gated on the negotiated flag; receiver drains abandoned slots unconditionally | config is quasi-reliable; COMP-1/-3/-5 apply, [`completeness::no_drop_requests_without_tlpktdrop`] enforces COMP-4 |
+//! | D2 | ~~sender too-late drop ignores the negotiated TLPKTDROP flag~~ **fixed** with D1 (same gate) | COMP-4 enforces |
 //! | D3 | `SRTO_SNDDROPDELAY` parsed but never applied; window is `max(1.25×latency, 1s)` | COMP-2 uses the actual window |
 //! | D6 | no release wakeup scheduled when the buffer front is a loss (+20ms..+300ms delay) | included in LAT-2 tolerance; [`latency::wakeup_granularity_after_loss`] documents |
 //! | D9 | `rx_dropped_data` triple-sourced, double-counts | CON-5 observation only |
@@ -225,7 +225,11 @@ impl Oracle {
         completeness::every_send_accounted_once(&self.params, &self.ledger, &mut self.report);
         completeness::sender_drops_only_when_too_late(&self.params, &self.ledger, &mut self.report);
         completeness::lossless_delivery_is_exact(&self.params, &self.ledger, &mut self.report);
-        completeness::tlpktdrop_off_is_a_stall(&self.params, &self.ledger, &mut self.report);
+        completeness::no_drop_requests_without_tlpktdrop(
+            &self.params,
+            &self.ledger,
+            &mut self.report,
+        );
         completeness::delivery_progress(&self.params, &self.ledger, &mut self.report);
         quiescence::closes_within_bound(&self.params, &self.ledger, &mut self.report);
         quiescence::shutdown_is_announced(&self.params, &self.ledger, &mut self.report);

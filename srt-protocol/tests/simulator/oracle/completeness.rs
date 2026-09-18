@@ -87,9 +87,9 @@ pub(super) fn every_send_accounted_once(
 /// The sender may abandon a packet only once it is too old to arrive in time:
 /// recommended threshold 1.25× latency with a 1-second floor (draft §4.6); libsrt's
 /// formula is `max(PEERLATENCY + SNDDROPDELAY, 1000) + 2×ACKinterval` ms
-/// (srtcore/core.cpp:7012). srt-rs uses `max(1.25 × send_latency, 1s)` applied
-/// unconditionally (src/protocol/sender/buffer.rs:57 — deviations D2/D3: the
-/// negotiated flag and SRTO_SNDDROPDELAY are ignored).
+/// (srtcore/core.cpp:7012). srt-rs uses `max(1.25 × send_latency, 1s)`, gated
+/// on the negotiated TLPKTDROP flag (src/protocol/sender/buffer.rs — D2 fixed
+/// with D1; deviation D3 remains: SRTO_SNDDROPDELAY is parsed but ignored).
 ///
 /// The wire-visible artifact is the DropRequest: its emission time must be at least
 /// the drop window after the send time of every packet it covers. Enforced SOFT in
@@ -173,21 +173,24 @@ pub(super) fn lossless_delivery_is_exact(
     }
 }
 
-/// ## COMP-4 — `too_late_packet_drop = false` (documented deviation D1 — observed, never failed)
+/// ## COMP-4 — No sanctioned drops without TLPKTDROP (HARD)
 ///
 /// The reference semantics: receiver drop disabled means "a lost packet can simply
 /// pause a delivery for some longer, potentially undefined time" while the sender
 /// stalls at the flow-control window (libsrt API.md:571-577,
-/// API-socket-options.md:520-524) — delivery stays *clean*, only unbounded.
+/// API-socket-options.md:520-524) — delivery stays *clean*, only unbounded. The
+/// wire-visible consequence: a sender on a `too_late_packet_drop = false`
+/// connection must never emit a DropRequest — abandoning data is exactly what the
+/// negotiated flag forbids (src/protocol/sender/buffer.rs drop gate).
 ///
-/// **srt-rs deviation D1**: the sender's too-late drop runs regardless of the
-/// negotiated flag and the resulting receiver-side `Dropped` slots never drain
-/// (src/protocol/sender/buffer.rs drop path; src/protocol/receiver/buffer.rs
-/// drop_packets does not advance `lrsn`), so the configuration permanently stalls.
-/// The oracle therefore treats this configuration as outside the supported
-/// envelope: it emits an observation when it detects no delivery progress with
-/// undelivered data, and enforces nothing else.
-pub(super) fn tlpktdrop_off_is_a_stall(
+/// **Deviation D1 (fixed)**: srt-rs used to run the sender's too-late drop
+/// regardless of the negotiated flag, and the resulting receiver-side `Dropped`
+/// slots never drained, so the configuration permanently stalled on the first
+/// unrecovered loss. The sender drop is now gated on the negotiated flag, and the
+/// receiver drains already-abandoned slots unconditionally (they can never be
+/// filled; draining them is not a "too late drop"). With both halves fixed the
+/// configuration is quasi-reliable, and COMP-1/-3/-5 apply to it.
+pub(super) fn no_drop_requests_without_tlpktdrop(
     params: &EnvelopeParams,
     ledger: &Ledger,
     report: &mut Report,
@@ -196,23 +199,20 @@ pub(super) fn tlpktdrop_off_is_a_stall(
         return;
     }
 
-    let undelivered = ledger
-        .sends
-        .iter()
-        .filter(|send| send.delivered_at.is_none())
-        .count();
-    if undelivered > 0 {
-        report.observe(
-            "D1",
+    if !ledger.drop_requests.is_empty() {
+        report.violation(
+            Grade::Hard,
+            Clause::Comp4,
+            None,
             format!(
-                "too_late_packet_drop=false run ended with {undelivered} undelivered send(s); \
-                 this configuration is a known permanent-stall deviation in srt-rs"
+                "too_late_packet_drop=false, yet the sender emitted {} DropRequest(s)",
+                ledger.drop_requests.len()
             ),
         );
     }
 }
 
-/// ## COMP-5 — Delivery-progress watchdog (HARD when TLPKTDROP is on)
+/// ## COMP-5 — Delivery-progress watchdog (HARD; bound depends on TLPKTDROP)
 ///
 /// With too-late packet drop enabled, a loss can stall delivery for at most
 /// the receiver's buffering latency plus the sender's drop window — after
@@ -222,20 +222,30 @@ pub(super) fn tlpktdrop_off_is_a_stall(
 /// corresponding send-time gap by at most
 /// `latency + max(1.25×latency, 1s) + latency_tolerance + slack`.
 ///
-/// A violation is a wedged receive path in a *supported* configuration — the
-/// D1 failure class (permanently undrainable slots), which in the
-/// unsupported `too_late_packet_drop = false` configuration is only observed
-/// by [`tlpktdrop_off_is_a_stall`]. This clause is the tripwire that catches
-/// any future regression with the same shape while the config is supported.
+/// With TLPKTDROP off (quasi-reliable since the D1 fix), a gap closes only by
+/// retransmission, and recovery time is bounded only in probability: each
+/// round costs on the order of an RTT (NAK feedback backs off at k×RTT), and
+/// a round fails with the loss rate. Sixteen rounds put the residual miss
+/// probability below 1e-22 at a 4% loss rate — generous enough never to be
+/// flaky, finite enough to catch a genuine wedge (which is infinite). The
+/// bound is `latency + latency_tolerance + slack + 16 × max(rtt, 1s)`,
+/// using the test-provided `mean_rtt_hint` (floor 1s when unset).
+///
+/// A violation is a wedged receive path — the D1 failure class (permanently
+/// undrainable slots). This clause is the tripwire that catches any
+/// regression with that shape in either configuration.
 pub(super) fn delivery_progress(params: &EnvelopeParams, ledger: &Ledger, report: &mut Report) {
-    if !params.too_late_packet_drop {
-        return;
-    }
-
-    let watchdog = params.latency
-        + (params.latency + params.latency / 4).max(Duration::from_secs(1))
-        + params.latency_tolerance
-        + params.quiescence_slack;
+    let watchdog = if params.too_late_packet_drop {
+        params.latency
+            + (params.latency + params.latency / 4).max(Duration::from_secs(1))
+            + params.latency_tolerance
+            + params.quiescence_slack
+    } else {
+        params.latency
+            + params.latency_tolerance
+            + params.quiescence_slack
+            + 16 * params.mean_rtt_hint.max(Duration::from_secs(1))
+    };
 
     let mut previous: Option<(std::time::Instant, std::time::Instant)> = None;
     for delivery in &ledger.deliveries {

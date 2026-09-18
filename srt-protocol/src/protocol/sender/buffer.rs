@@ -18,6 +18,10 @@ use crate::{
 #[derive(Debug)]
 pub struct SendBuffer {
     latency_window: Duration,
+    /// The negotiated TLPKTDROP flag (local AND peer). With it off, the
+    /// sender must keep retransmitting past the drop window instead of
+    /// abandoning packets with a DropRequest (deviation D1, sender half).
+    too_late_packet_drop: bool,
     flow_window_size: usize,
     buffer: VecDeque<SendBufferEntry>,
     max_buffer_size: usize,
@@ -58,6 +62,7 @@ impl SendBuffer {
                 settings.send_tsbpd_latency + settings.send_tsbpd_latency / 4, // 125% of TSBPD
                 Duration::from_secs(1),
             ),
+            too_late_packet_drop: settings.too_late_packet_drop,
             rtt: Rtt::default(),
             rto_queue: Default::default(),
         }
@@ -66,7 +71,10 @@ impl SendBuffer {
     pub fn push_data(&mut self, packet: DataPacket) -> PushDataResult {
         let result = if self.buffer.len() < self.max_buffer_size {
             Ok(())
-        } else if let Some(entry) = self.buffer.pop_front() {
+        // pop_front (the method) also removes the evicted packet's RTO
+        // entry: a stale rto_queue head whose packet left the buffer would
+        // block all RTO retransmission for the rest of the connection
+        } else if let Some(entry) = self.pop_front() {
             self.buffer_len_bytes -= entry.packet.wire_size();
 
             // remove packet from lost list if we are dropping it
@@ -280,6 +288,12 @@ impl SendBuffer {
     }
 
     fn drop_too_late_packets(&mut self, ts_now: TimeStamp) -> Option<Range<SeqNumber>> {
+        // only a negotiated TLPKTDROP sanctions abandoning late packets;
+        // with it off the packets stay buffered for retransmission until
+        // acknowledged (libsrt gates its sender drop the same way)
+        if !self.too_late_packet_drop {
+            return None;
+        }
         let latency_window = self.latency_window;
         let front = &self
             .buffer
@@ -412,10 +426,19 @@ where
         use Loss::*;
         let front = self.buffer.front_packet();
         let next_send = self.buffer.next_send;
+        // a NAK behind the buffer front refers to data no longer held
+        // (acknowledged, or lost to an app-level buffer overrun). Answering
+        // with a DropRequest is only sanctioned when TLPKTDROP was
+        // negotiated; otherwise nothing may be announced as dropped
+        let stale = if self.buffer.too_late_packet_drop {
+            Dropped
+        } else {
+            Ignored
+        };
         self.loss_list.next().map(|next| match (front, next_send) {
             (_, next_send) if next >= next_send => (Ignored, next),
-            (Some(front), _) if next < front => (Dropped, next),
-            (None, _) => (Dropped, next),
+            (Some(front), _) if next < front => (stale, next),
+            (None, _) => (stale, next),
             (Some(_), _) => {
                 self.buffer.lost_list.insert(next);
                 (Added, next)
@@ -655,6 +678,86 @@ mod test {
 
     fn nak_retransmit_packet(n: u32) -> SenderAction {
         SenderAction::RetransmitNak(test_data_packet(n, true))
+    }
+
+    #[test]
+    fn capacity_eviction_does_not_wedge_rto() {
+        // push_data's capacity eviction must clean up the evicted packet's
+        // RTO entry: a stale rto_queue head whose packet left the buffer
+        // short-circuits send_next_rto_packet forever, silently disabling
+        // ALL RTO retransmission for the rest of the connection
+        let mut settings = new_settings();
+        settings.send_buffer_size = PacketCount(2);
+        let mut buffer = SendBuffer::new(&settings);
+        let _ = buffer.push_data(test_data_packet(0, false));
+        let _ = buffer.push_data(test_data_packet(1, false));
+        // transmit both so each has an RTO entry
+        let _ = buffer.next_snd_actions(TimeStamp::MIN, 2, false).count();
+        // overflow: evicts packet 0, whose RTO entry must go with it
+        assert!(buffer.push_data(test_data_packet(2, false)).is_err());
+
+        // later (within the too-late drop window), RTO retransmission of the
+        // surviving packet 1 must fire
+        let late = TimeStamp::MIN + Duration::from_secs(2);
+        let actions = buffer.next_snd_actions(late, 1, false).collect::<Vec<_>>();
+        assert!(
+            actions.iter().any(
+                |a| matches!(a, SenderAction::RetransmitRto(p) if p.seq_number == SeqNumber(1))
+            ),
+            "RTO retransmission wedged on the evicted packet's stale entry: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn stale_nak_without_tlpktdrop_is_ignored() {
+        // a NAK behind the buffer front refers to data that was already
+        // acknowledged (or lost to an app-level buffer overrun). With
+        // TLPKTDROP negotiated off, the sender must not answer it with a
+        // DropRequest — nothing was sanctioned to drop
+        let mut settings = new_settings();
+        settings.too_late_packet_drop = false;
+        let mut buffer = SendBuffer::new(&settings);
+        for n in 0..4 {
+            let _ = buffer.push_data(test_data_packet(n, false));
+        }
+        let _ = buffer.next_snd_actions(TimeStamp::MIN, 4, false).count();
+        buffer
+            .update_largest_acked_seq_number(SeqNumber(2), None, None)
+            .unwrap();
+
+        for (loss, range) in buffer.add_to_loss_list([SeqNumber(0), SeqNumber(1)].iter().collect())
+        {
+            assert_eq!(
+                loss,
+                Loss::Ignored,
+                "stale NAK must not produce a drop with TLPKTDROP off: {range:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_sender_drops_when_tlpktdrop_negotiated_off() {
+        // D1, sender half: with TLPKTDROP negotiated off the sender must keep
+        // packets available for retransmission past the drop window instead
+        // of abandoning them with a DropRequest
+        let mut settings = new_settings();
+        settings.too_late_packet_drop = false;
+        let mut buffer = SendBuffer::new(&settings);
+        let _ = buffer.push_data(test_data_packet(0, false));
+        // emit it once so it is in flight
+        let _ = buffer.next_snd_actions(TimeStamp::MIN, 1, false).count();
+
+        // far past the drop window (max(1.25 × TSBPD, 1s))
+        let late = TimeStamp::MIN + TSBPD * 10;
+        let actions = buffer.next_snd_actions(late, 1, false).collect::<Vec<_>>();
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, SenderAction::Drop(_))),
+            "sender dropped despite TLPKTDROP off: {actions:?}"
+        );
+        // the packet is still buffered for retransmission
+        assert_eq!(buffer.front_packet(), Some(SeqNumber(0)));
     }
 
     #[test]

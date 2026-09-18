@@ -24,7 +24,7 @@ use rand_distr::{Bernoulli, Normal};
 
 use srt_protocol::{
     connection::DuplexConnection,
-    options::{CryptoMode, KeySize},
+    options::{CryptoMode, KeySize, PacketCount},
     protocol::pending_connection::{connect::Connect, listen::Listen},
     settings::{ConnInitSettings, CookieSecret, KeyMaterialRefreshSettings, KeySettings},
 };
@@ -110,22 +110,21 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     }
 }
 
-/// Deviation D1, demonstrated end-to-end: with `too_late_packet_drop = false`
-/// negotiated by a real handshake, the first unrecovered loss wedges the
-/// receive buffer permanently (the sender's unconditional too-late drop plus
-/// undrainable `Dropped` slots), and everything after it is discarded at
-/// close. The envelope marks the configuration unsupported: the oracle must
-/// emit the D1 observation and no hard violations. This test is a canary — it
-/// FAILS when someone fixes D1, which is the prompt to update the envelope
-/// (enable COMP clauses for the config) and delete this expectation.
+/// Deviation D1, fixed, demonstrated end-to-end: with `too_late_packet_drop
+/// = false` negotiated by a real handshake over a network whose 1.5s one-way
+/// delay defeats the (now-gated) sender drop window, the stream must be
+/// quasi-reliable — the sender retransmits until acknowledged, the receiver
+/// waits out every gap, and all data arrives. This was the D1 stall canary;
+/// it now guards the fix: the sender emits no DropRequests (COMP-4) and
+/// delivery makes progress within the retransmission-rounds bound (COMP-5).
 #[test]
-fn full_lifecycle_tlpktdrop_off_stalls_d1() {
-    let report = do_stall_demo(4242424242, 1000);
+fn full_lifecycle_tlpktdrop_off_is_reliable() {
+    let report = do_tlpktdrop_off(4242424242, 1000);
     assert!(
-        report.observations.iter().any(|o| o.tag == "D1"),
-        "expected the D1 stall observation; did someone fix D1? \
-         (update the envelope: COMP clauses for tlpktdrop=off, and this test)"
+        report.observations.iter().all(|o| o.tag != "D1"),
+        "the D1 observation should no longer exist: {report:?}"
     );
+    assert_eq!(report.summary.drop_request_ranges, 0);
 }
 
 #[test]
@@ -336,8 +335,8 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
 /// A full-lifecycle run with `too_late_packet_drop = false` on both sides,
 /// negotiated through the real handshake. See
 /// [`full_lifecycle_tlpktdrop_off_stalls_d1`].
-fn do_stall_demo(seed: u64, packets: usize) -> Report {
-    println!("stall_demo seed is {seed}");
+fn do_tlpktdrop_off(seed: u64, packets: usize) -> Report {
+    println!("tlpktdrop_off seed is {seed}");
 
     let _ = pretty_env_logger::try_init();
 
@@ -357,8 +356,15 @@ fn do_stall_demo(seed: u64, packets: usize) -> Report {
 
     let mut caller_settings = settings(seed, 1, Crypto::None, start);
     caller_settings.too_late_packet_drop = false;
+    // the default send buffer (~32 packets) is far smaller than one 3s-RTT
+    // flight at 100 pkt/s: live-mode capacity eviction would silently
+    // discard unacked data, which no amount of retransmission can recover
+    caller_settings.send_buffer_size = PacketCount(8192);
+    caller_settings.recv_buffer_size = PacketCount(8192);
     let mut listener_settings = settings(seed, 2, Crypto::None, start);
     listener_settings.too_late_packet_drop = false;
+    listener_settings.send_buffer_size = PacketCount(8192);
+    listener_settings.recv_buffer_size = PacketCount(8192);
 
     let starting_seqnum = ChaCha12Rng::seed_from_u64(seed ^ 3).gen();
     let caller = Connect::new(
@@ -393,6 +399,8 @@ fn do_stall_demo(seed: u64, packets: usize) -> Report {
     );
     params.early_tolerance += rtt;
     params.latency_tolerance += rtt;
+    // COMP-5's tlpktdrop=off watchdog budgets retransmission rounds in RTTs
+    params.mean_rtt_hint = rtt;
     let oracle = Oracle::new(params);
 
     input_data_simulation(
@@ -412,14 +420,15 @@ fn do_stall_demo(seed: u64, packets: usize) -> Report {
         start,
         |_, _, _| total_recvd += 1,
     );
-    // the configuration is outside the supported envelope, but it must not
-    // produce hard violations — only the D1 observation
     report.assert_ok();
 
-    // the stall: delivery stops at the first unrecovered gap
-    assert!(
-        total_recvd < packets,
-        "expected the D1 stall to lose packets, but all {packets} arrived"
+    // quasi-reliable: every loss is recovered by retransmission, so the
+    // whole stream arrives despite the 3s RTT dwarfing the old drop window
+    assert_eq!(
+        total_recvd,
+        packets,
+        "tlpktdrop=off must deliver everything; lost {} packet(s)",
+        packets - total_recvd
     );
 
     report

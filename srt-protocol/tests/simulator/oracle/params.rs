@@ -9,8 +9,9 @@
 //! | Condition | Effect |
 //! |---|---|
 //! | `fault.lossless()` | COMP-3 (exact delivery) becomes HARD; gap clauses are vacuous |
-//! | `!too_late_packet_drop` | COMP-1/2/3 disabled; the configuration is a documented |
-//! |   | deviation (D1: permanent stall) — the oracle only observes, never fails |
+//! | `!too_late_packet_drop` | COMP-2 vacuous (no sanctioned drops exist); COMP-4 forbids |
+//! |   | DropRequests outright; COMP-5 uses the retransmission-rounds bound |
+//! |   | (quasi-reliable since the D1 fix) |
 //! | `encrypted` | INT-1 payload identity still holds (payloads compared end-to-end, |
 //! |   | plaintext at both edges); INT-4 (tamper rejection) applies only with |
 //! |   | `fault.corruption`, which no current fault model produces |
