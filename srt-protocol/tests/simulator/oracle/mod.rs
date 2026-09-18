@@ -56,10 +56,11 @@
 //! | D2 | ~~sender too-late drop ignores the negotiated TLPKTDROP flag~~ **fixed** with D1 (same gate) | COMP-4 enforces |
 //! | D3 | `SRTO_SNDDROPDELAY` parsed but never applied; window is `max(1.25×latency, 1s)` | COMP-2 uses the actual window |
 //! | D6 | no release wakeup scheduled when the buffer front is a loss (+20ms..+300ms delay) | included in LAT-2 tolerance; [`latency::wakeup_granularity_after_loss`] documents |
-//! | D9 | `rx_dropped_data` triple-sourced, double-counts | CON-5 observation only |
-//! | D10 | `tx_loss_data`/`tx_dropped_data` count NAK ranges, not packets | CON-6 non-assertion |
-//! | D11 | sender too-late drops increment no statistic | CON-5/CON-6 |
-//! | D12 | `rx_ack2_errors` increments on success (inverted) | CON-6 non-assertion |
+//! | D9 | FIXED: `rx_dropped_data` counts each undelivered packet once (belated arrivals moved to `rx_belated_data`) | CON-5 asserted |
+//! | D10 | FIXED: `tx_loss_data`/`tx_dropped_data` count packets; loss re-reports excluded | CON-6 updated |
+//! | D11 | FIXED: sender too-late drops count in `tx_dropped_data` at the drop | CON-5 asserted |
+//! | D12 | FIXED: `rx_ack2_errors` counts unmatched ACK2s | CON-6 updated |
+//! | D22 | `rx_unique_data` excludes recovered first-copies (they count in `rx_retransmit_data`; libsrt's `pktRecvUniqueTotal` includes them) | CON-5 sums both |
 //! | D15 | ~~receiver-drain close may discard queued output (incl. Shutdown)~~ **FIXED**: close now drains the output queue first (`check_receive_close_timeout` takes `output_empty`; regression: `tests/shutdown_flush.rs`) | CON-3 overcount is now HARD absent DropRequests |
 //! | D17 | `in_order_delivery` flag and `SRTO_LOSSMAXTTL` wired but inert | no clause depends on them |
 //! | D20 | ten statistics fields permanently zero | CON-6 non-assertion list |

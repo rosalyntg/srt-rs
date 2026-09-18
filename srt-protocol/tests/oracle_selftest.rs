@@ -169,6 +169,10 @@ fn matching_stats(count: u32) -> (SocketStatistics, SocketStatistics) {
     let mut receiver = stats();
     receiver.rx_all_packets = u64::from(count) + 1;
     receiver.rx_data = u64::from(count);
+    // every original was admitted exactly once and delivered: the CON-5
+    // cross-side law balances (rx_unique + rx_retransmit + rx_dropped ==
+    // tx_unique)
+    receiver.rx_unique_data = u64::from(count);
     (sender, receiver)
 }
 
@@ -296,17 +300,52 @@ fn stats_mismatch_fires_con_clauses() {
     assert!(clauses.contains(&Clause::Con4), "{clauses:?}");
 }
 
-/// With D15 fixed, a `tx_unique_data` overcount that no DropRequest accounts
-/// for means a packet was enqueued but never emitted — a hard CON-3 violation,
-/// no longer a tolerated discard-at-close observation.
+/// With D15 and D11 fixed, `tx_unique_data` must equal the originals on the
+/// wire exactly: an overcount means a packet was counted without ever being
+/// emitted — a hard CON-3 violation.
 #[test]
 fn unaccounted_enqueue_overcount_fires_con_3() {
     let start = Instant::now();
     let (oracle, now) = compliant_run(start, 5, lossy());
-    let (mut sender, receiver) = matching_stats(5);
-    sender.tx_unique_data += 1; // enqueued, never on the wire, no DropRequest
+    let (mut sender, mut receiver) = matching_stats(5);
+    sender.tx_unique_data += 1; // counted, never on the wire
+    receiver.rx_unique_data += 1; // keep CON-5 balanced so only CON-3 fires
     let report = oracle.finish(now, &sender, &receiver);
     assert!(hard_clauses(&report).contains(&Clause::Con3), "{report:?}");
+}
+
+/// CON-5 (libsrt V-4, promoted with the D9/D11 fixes): the receiver counting
+/// more admissions + drops than the sender uniquely sent means some packet
+/// was counted twice — the D9 bug class, now a hard violation.
+#[test]
+fn cross_side_overcount_fires_con_5() {
+    let start = Instant::now();
+    let (oracle, now) = compliant_run(start, 5, lossy());
+    let (sender, mut receiver) = matching_stats(5);
+    receiver.rx_dropped_data += 1; // delivered 5 AND dropped 1 of 5 sent
+    let report = oracle.finish(now, &sender, &receiver);
+    assert!(hard_clauses(&report).contains(&Clause::Con5), "{report:?}");
+}
+
+/// A shortfall on the receiver side is legitimate (in-flight tail, unheard
+/// tail losses, orphan close) and must stay an observation, not a violation.
+#[test]
+fn cross_side_shortfall_is_an_observation() {
+    let start = Instant::now();
+    let (oracle, now) = compliant_run(start, 5, lossy());
+    let (sender, mut receiver) = matching_stats(5);
+    // one ingested original never admitted (e.g. undecryptable) and its
+    // loss never learned: rx_data still counts it, the delivery law does not
+    receiver.rx_unique_data -= 1;
+    let report = oracle.finish(now, &sender, &receiver);
+    assert!(
+        !hard_clauses(&report).contains(&Clause::Con5),
+        "a shortfall must not be a hard violation: {report:?}"
+    );
+    assert!(
+        report.observations.iter().any(|o| o.tag == "CON-5"),
+        "the shortfall must be observed: {report:?}"
+    );
 }
 
 #[test]

@@ -179,7 +179,13 @@ mod synchronized_remote_clock {
 
     proptest! {
         #[test]
-        fn synchronize(drift_micros: i32) {
+        // the drift domain keeps the first sample's measured drift
+        // (−100s base offset + drift) far outside PLAUSIBLE_START: this
+        // test exercises the three-agreeing-samples fallback anchor. The
+        // plausible-first-sample fast path is covered by
+        // poisoned_first_sample_is_corrected and the srt-tokio
+        // single_packet_tsbpd integration test.
+        fn synchronize(drift_micros in -40_000_000i32..40_000_000) {
             const MAX_SAMPLES: i32 = 1000;
             let drift = TimeSpan::from_micros(drift_micros / 2);
             let start = Instant::now() + TimeSpan::MAX;

@@ -26,6 +26,8 @@ pub struct SocketStatistics {
     pub rx_clock_drift_mean: i64,
     pub rx_clock_drift_stddev: i64,
 
+    /// The number of received ACK2 (ACKACK) packets that matched no
+    /// outstanding full ACK — failures, not successes.
     pub rx_ack2_errors: i64,
 
     /// The total number of sent DATA packets, including retransmissions ([tx_retransmit_data](#tx_retransmit_data)).
@@ -84,6 +86,9 @@ pub struct SocketStatistics {
     /// 1. Sender receives a loss report (NAK) from a receiver.
     /// 2. Sender initiates retransmission after not receiving an ACK packet for a certain timeout.
     /// Refer to `FASTREXMIT` and `LATEREXMIT` algorithms.
+    ///
+    /// Counts packets, each once: periodic NAKs re-reporting a loss already on
+    /// the sender's loss list do not count again.
     pub tx_loss_data: u64, // pktSndLossTotal
 
     /// The total number of SRT DATA packets detected as presently missing (either reordered or lost)
@@ -174,9 +179,15 @@ pub struct SocketStatistics {
 
     /// The total number of DATA packets _dropped_ by the SRT receiver and, as a result, not delivered to the upstream application (refer to [TLPKTDROP](https://github.com/Haivision/srt-rfc/blob/master/draft-sharabayko-mops-srt.md#too-late-packet-drop-too-late-packet-drop) mechanism).
     ///
-    /// This statistic counts
-    /// - arrived too late packets (retransmitted or original packets arrived out of order),
-    /// - arrived in time packets, but decrypted with errors (see also [rx_decrypt_errors](#rx_decrypt_errors) statistic).
+    /// Counts each never-delivered sequence number exactly once, at the moment
+    /// the receiver abandons it: when a sender DropRequest marks it dropped, or
+    /// when the too-late drain discards its slot — whichever happens first.
+    /// Belated copies arriving after abandonment count in
+    /// [rx_belated_data](#rx_belated_data) instead, and packets that were
+    /// received but discarded undelivered (e.g. fragments of an incomplete
+    /// message) are in [rx_unique_data](#rx_unique_data), not here — so
+    /// `rx_unique_data + rx_retransmit_data + rx_dropped_data` never exceeds
+    /// the peer's `tx_unique_data` (libsrt identity V-4).
     //
     // TODO: Should we provide these configuration options?
     // Packets may be dropped conditionally when both `SRTO_TSBPDMODE` and `SRTO_TLPKTDROP` socket options are enabled, refer to [SRT API Socket Options](API-socket-options.md).
@@ -245,11 +256,11 @@ pub struct SocketStatistics {
     /// all the headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
     pub tx_dropped_bytes: u64, // byteSndDropTotal
 
-    /// Same as [rx_dropped_data](#rx_dropped_data), but expressed in bytes, including payload and
-    /// all the headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT). Bytes for the dropped packets'
-    /// payloads are estimated based on the average packet size.
-    // TODO: do we really need this?
-    //  this could be calculated based on rx_dropped_data * (tx_data_bytes / tx_data)
+    /// Same as [rx_dropped_data](#rx_dropped_data), but expressed in bytes.
+    /// Currently never written: dropped packets were never received, so their
+    /// payload sizes are unknowable without libsrt's estimation heuristic
+    /// (`rx_dropped_data * average packet size`), which srt-rs does not
+    /// implement yet.
     pub rx_dropped_bytes: u64, // byteRcvDropTotal
 
     /// Same as [rx_decrypt_errors](#rx_decrypt_errors), but expressed in bytes, including payload

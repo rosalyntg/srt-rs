@@ -872,6 +872,7 @@ pub extern "C" fn srt_bstats(
     perf.pktSndDropTotal = stats.tx_dropped_data as c_int;
     perf.pktRcvDropTotal = stats.rx_dropped_data as c_int;
     perf.pktRcvUndecryptTotal = stats.rx_decrypt_errors as c_int;
+    perf.pktRcvBelated = stats.rx_belated_data as i64;
     perf.byteSentTotal = stats.tx_bytes;
     perf.byteRecvTotal = stats.rx_bytes;
     perf.byteSndDropTotal = stats.tx_dropped_bytes;

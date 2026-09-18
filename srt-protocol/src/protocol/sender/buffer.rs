@@ -440,8 +440,14 @@ where
             (Some(front), _) if next < front => (stale, next),
             (None, _) => (stale, next),
             (Some(_), _) => {
-                self.buffer.lost_list.insert(next);
-                (Added, next)
+                // a periodic NAK re-reporting a loss already on the list is
+                // not a new loss: only first insertions classify as Added
+                // (pktSndLossTotal counts unique packets)
+                if self.buffer.lost_list.insert(next) {
+                    (Added, next)
+                } else {
+                    (Ignored, next)
+                }
             }
         })
     }
@@ -483,6 +489,10 @@ pub enum SenderAction {
     RetransmitRto(DataPacket),
     // Retransmission from NAK
     RetransmitNak(DataPacket),
+    // The close-drain re-emission of the last unacknowledged packet (it was
+    // already sent once, so it goes out with the retransmitted flag set and
+    // counts as a retransmission, not another unique send)
+    RetransmitFlush(DataPacket),
     Drop(Range<SeqNumber>),
     WaitForInput,
     // sender flow window exceeded"
@@ -529,6 +539,11 @@ impl<'a> SenderAlgorithmIterator<'a> {
     fn retransmit_rto(&mut self, p: DataPacket) -> Option<SenderAction> {
         self.packets_to_send = self.packets_to_send.saturating_sub(1);
         Some(SenderAction::RetransmitRto(p))
+    }
+
+    fn retransmit_flush(&mut self, p: DataPacket) -> Option<SenderAction> {
+        self.packets_to_send = self.packets_to_send.saturating_sub(1);
+        Some(SenderAction::RetransmitFlush(p))
     }
 
     fn wait_for_input(&mut self) -> Option<SenderAction> {
@@ -601,7 +616,8 @@ impl<'a> Iterator for SenderAlgorithmIterator<'a> {
 
             self.send(p)
         } else if let Some(p) = self.buffer.flush_on_close(self.should_drain) {
-            self.send(p)
+            // already transmitted once: a retransmission on the wire
+            self.retransmit_flush(p)
         } else {
             // NOTE: we wait the same amount regardless if we are waiting for packets or data
             //
@@ -1019,11 +1035,12 @@ mod test {
         );
         assert!(buffer.has_packets_to_send());
 
-        // handle duplicate NAKs gracefully
+        // handle duplicate NAKs gracefully: a re-report of packets already
+        // on the loss list classifies as Ignored so it is not counted again
         let loss = buffer
             .add_to_loss_list([SeqNumber(1), SeqNumber(2)].iter().collect())
             .collect::<Vec<_>>();
-        assert_eq!(loss, vec![(Added, SeqNumber(1)..SeqNumber(3)),]);
+        assert_eq!(loss, vec![(Ignored, SeqNumber(1)..SeqNumber(3)),]);
     }
 
     #[test]
