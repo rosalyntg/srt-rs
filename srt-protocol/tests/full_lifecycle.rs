@@ -332,6 +332,130 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
     report
 }
 
+/// Deviation D21, fixed, demonstrated end-to-end: an encrypted stream over a
+/// deep (3s-RTT) link with an aggressive 64/16 key refresh. Every retransmission
+/// is hundreds of packets — several key generations — behind the live edge, so
+/// before the fix a retransmitted packet was encrypted under a key both ends had
+/// already retired: under CTR it decrypted to garbage (INT-1); under GCM its tag
+/// failed and the `too_late_packet_drop = false` connection wedged on the
+/// endless re-NAK of undecryptable ciphertext. Sender-side key-retirement pacing
+/// now holds each key commission until the send buffer has drained every packet
+/// under the key it would retire, so the stream delivers completely with no
+/// decryption errors (INT-5).
+#[test]
+fn full_lifecycle_ctr_deep_tail_rekey() {
+    // once garbage-on-delivery (INT-1) before key-retirement pacing
+    do_deep_tail_rekey(0x0DD_C0FFEE, 2000, Crypto::Ctr);
+    for _ in 0..4 {
+        do_deep_tail_rekey(rand::random(), 2000, Crypto::Ctr);
+    }
+}
+
+#[test]
+fn full_lifecycle_gcm_deep_tail_rekey() {
+    // once a permanent wedge (re-NAK storm on undecryptable ciphertext) before
+    // the fix; the runaway guard in drive() would fire. Now: full delivery.
+    do_deep_tail_rekey(0x0DD_C0FFEE, 2000, Crypto::Gcm);
+    for _ in 0..4 {
+        do_deep_tail_rekey(rand::random(), 2000, Crypto::Gcm);
+    }
+}
+
+/// Shared body for the deep-tail rekey tests: `too_late_packet_drop = false`
+/// (so late retransmissions are delivered rather than dropped, exposing a
+/// retired-key retransmission instead of masking it as loss) with encryption
+/// and the aggressive 64/16 refresh from [`settings`].
+fn do_deep_tail_rekey(seed: u64, packets: usize, crypto: Crypto) -> Report {
+    println!("deep_tail_rekey seed is {seed} ({crypto:?})");
+
+    let _ = pretty_env_logger::try_init();
+
+    let caller_addr: SocketAddr = ([127, 0, 0, 1], 2222).into();
+    let listener_addr: SocketAddr = ([127, 0, 0, 1], 2224).into();
+    let start = Instant::now();
+
+    // 1.5s one-way delay (3s RTT): every retransmission is several 64-packet
+    // key generations behind the live edge
+    let mut sim = RandomLossSimulation {
+        rng: StdRng::seed_from_u64(seed),
+        delay_dist: Normal::new(1.5, 0.2).unwrap(),
+        drop_dist: Bernoulli::new(0.04).unwrap(),
+    };
+    let mut schedule = move |now: Instant| PacketFate::from(sim.next_packet_schedule(now));
+
+    let mut caller_settings = settings(seed, 1, crypto, start);
+    caller_settings.too_late_packet_drop = false;
+    caller_settings.send_buffer_size = PacketCount(8192);
+    caller_settings.recv_buffer_size = PacketCount(8192);
+    let mut listener_settings = settings(seed, 2, crypto, start);
+    listener_settings.too_late_packet_drop = false;
+    listener_settings.send_buffer_size = PacketCount(8192);
+    listener_settings.recv_buffer_size = PacketCount(8192);
+
+    let starting_seqnum = ChaCha12Rng::seed_from_u64(seed ^ 3).gen();
+    let caller = Connect::new(
+        listener_addr,
+        caller_addr.ip(),
+        caller_settings,
+        None,
+        starting_seqnum,
+    );
+    let listener = Listen::new(listener_settings, false);
+
+    let mut network = NetworkSimulator::new(caller_addr, listener_addr);
+    let pair = establish(&mut network, &mut schedule, caller, listener, start)
+        .expect("deep-tail rekey handshake should not be rejected");
+
+    let mut sender = DuplexConnection::new(pair.caller);
+    let mut receiver = DuplexConnection::new(pair.listener);
+
+    let rtt = sender.settings().rtt;
+    let mut params = EnvelopeParams::new(
+        sender.settings(),
+        start,
+        FaultModel {
+            loss_rate: 0.04,
+            reorder: true,
+            ..Default::default()
+        },
+    );
+    params.early_tolerance += rtt;
+    params.latency_tolerance += rtt;
+    params.mean_rtt_hint = rtt;
+    let oracle = Oracle::new(params);
+
+    input_data_simulation(
+        pair.connected_at,
+        packets,
+        Duration::from_millis(10),
+        &mut network.sender,
+    );
+
+    let mut total_recvd = 0usize;
+    let report = drive(
+        &mut network,
+        &mut sender,
+        &mut receiver,
+        oracle,
+        &mut schedule,
+        start,
+        |_, _, _| total_recvd += 1,
+    );
+    // key-retirement pacing keeps every retired key alive until its data is
+    // acknowledged, so no retransmission is ever undecryptable: INT-1 (no
+    // garbage) and INT-5 (no decrypt errors) both hold, and the quasi-reliable
+    // (tlpktdrop=off) stream delivers in full
+    report.assert_ok();
+    assert_eq!(
+        total_recvd,
+        packets,
+        "deep-tail rekey must deliver everything; lost {} packet(s)",
+        packets - total_recvd
+    );
+
+    report
+}
+
 /// A full-lifecycle run with `too_late_packet_drop = false` on both sides,
 /// negotiated through the real handshake. See
 /// [`full_lifecycle_tlpktdrop_off_stalls_d1`].

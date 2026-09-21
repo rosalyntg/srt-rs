@@ -154,15 +154,23 @@ pub struct KeyMaterialRefresh {
     ///
     /// The value of SRTO_KMPREANNOUNCE must not exceed (SRTO_KMREFRESHRATE - 1) / 2`.
     ///
-    /// Default value: 2^12
+    /// Default value: 2^15 (chosen ≥ the default flow control window so the old
+    /// key outlives the deepest possible retransmission; see the note on the
+    /// flight-window minimum above).
     pub pre_announcement_period: PacketCount,
 }
 
 impl Default for KeyMaterialRefresh {
     fn default() -> Self {
         Self {
-            period: PacketCount(1u64 << 24),                  // 2^25
-            pre_announcement_period: PacketCount(1u64 << 12), // 2^12,
+            period: PacketCount(1u64 << 24), // 2^24
+            // ≥ the default flow_control_window_size (25600): the pre-announce
+            // period doubles as the key-retention window, and a retired key
+            // must outlive every in-flight (retransmittable) packet or a
+            // retransmission decrypts to garbage (deviation D21). Sender-side
+            // key-retirement pacing enforces this even for smaller values; this
+            // default simply satisfies libsrt's documented constraint up front.
+            pre_announcement_period: PacketCount(1u64 << 15), // 2^15 = 32768
         }
     }
 }

@@ -200,6 +200,35 @@ fn unknown_payload_fires_int_1() {
 }
 
 #[test]
+fn self_inflicted_decrypt_failure_fires_int_5() {
+    // a corruption-free run that nonetheless reports a decryption failure can
+    // only mean the sender retired a key while data under it was in flight
+    // (deviation D21) — a HARD INT-5 violation
+    let start = Instant::now();
+    let oracle = Oracle::new(params(start, lossy())); // lossy() has corruption=false
+    let mut receiver = stats();
+    receiver.rx_decrypt_errors = 1;
+    let report = oracle.finish(start, &stats(), &receiver);
+    assert!(hard_clauses(&report).contains(&Clause::Int5));
+}
+
+#[test]
+fn decrypt_failure_under_corruption_is_not_int_5() {
+    // with a corruption fault model a decryption failure is legitimate
+    // (a flipped ciphertext byte), so INT-5 does not apply
+    let start = Instant::now();
+    let fault = FaultModel {
+        corruption: true,
+        ..lossy()
+    };
+    let oracle = Oracle::new(params(start, fault));
+    let mut receiver = stats();
+    receiver.rx_decrypt_errors = 3;
+    let report = oracle.finish(start, &stats(), &receiver);
+    assert!(!hard_clauses(&report).contains(&Clause::Int5));
+}
+
+#[test]
 fn duplicate_delivery_fires_int_2() {
     let start = Instant::now();
     let mut oracle = Oracle::new(params(start, lossy()));

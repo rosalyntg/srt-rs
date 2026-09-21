@@ -89,6 +89,23 @@ struct EncryptionState {
     packets_until_transmit: usize,
     packets_until_key_switch: usize,
     last_key_material: Option<KeyingMaterialMessage>,
+    // true once a key has been commissioned for the upcoming switch and the
+    // active SEK has not yet flipped to it; gates `try_switch_stream_keys` so a
+    // deferred commission (see `retiring_before`) cannot be followed by a
+    // switch to a key the receiver was never told about
+    awaiting_switch: bool,
+    // The first sequence number of the current key generation. The *next*
+    // commission overwrites the key two generations back — the one every
+    // packet below this boundary was encrypted with — so that commission must
+    // wait until the send buffer has no such packet left to retransmit.
+    // `None` until the first key switch (the first commission destroys only
+    // the unused handshake key of the opposite parity, so it is never gated).
+    retiring_before: Option<SeqNumber>,
+    // Lowest unacknowledged sequence number (the ACK's "next expected"), fed
+    // from `handle_ack_packet`. Everything below it is acknowledged and can
+    // never be retransmitted again. `None` until the first ACK arrives, which
+    // is always long before `retiring_before` is first set.
+    acked_front: Option<SeqNumber>,
     // seeded from CipherSettings::refresh_seed so key refresh is replayable
     rng: ChaCha12Rng,
 }
@@ -112,6 +129,32 @@ impl EncryptionState {
 
     fn try_schedule_pre_announcment(&mut self) {
         if self.packets_until_pre_announcement == 0 {
+            // Serialize: at most one key commission may be pending its switch.
+            // The next key's generation boundary (`retiring_before`) is only
+            // known once the current pending switch completes, so committing a
+            // second key first would retire a generation using a stale boundary
+            // — which, under a deep (RTT ≫ refresh period) link where the switch
+            // lags the commission counter by many packets, destroys a key whose
+            // generation is still in flight. Wait for the switch.
+            if self.awaiting_switch {
+                return;
+            }
+
+            // Key-retirement pacing (deviation D21): commissioning the next
+            // key overwrites the key two generations back. If the send buffer
+            // still holds a packet encrypted under that key, a retransmission
+            // of it would be undecryptable at the peer (CTR garbage; GCM tag
+            // failure and a possible stall). Defer the commission — keep the
+            // counter at 0 so every subsequent packet retries — until the ACK
+            // front has passed the retiring generation entirely. Wire-
+            // compatible: KM refresh simply happens later, and KMREQ is
+            // idempotent. Fail-safe: defer while the ACK front is unknown.
+            if let Some(retiring) = self.retiring_before {
+                if self.acked_front.map_or(true, |front| front < retiring) {
+                    return;
+                }
+            }
+
             self.packets_until_pre_announcement = self.key_refresh.period();
             self.packets_until_transmit = 0;
 
@@ -122,6 +165,7 @@ impl EncryptionState {
                     &mut self.rng,
                 );
             }
+            self.awaiting_switch = true;
         }
     }
 
@@ -137,16 +181,27 @@ impl EncryptionState {
         }
     }
 
-    fn try_switch_stream_keys(&mut self) {
+    fn try_switch_stream_keys(&mut self, seq_number: SeqNumber) {
         use DataEncryption::*;
         if self.packets_until_key_switch == 0 {
             self.packets_until_key_switch = self.key_refresh.period();
-            if self.last_key_material.is_none() {
+            // `awaiting_switch` ensures a commission actually happened for this
+            // generation (it may have been deferred past the nominal switch
+            // point); `last_key_material.is_none()` ensures the peer has
+            // acknowledged the new key (KMRSP received). Both are required so a
+            // deferred commission never triggers a switch to an unannounced key.
+            if self.awaiting_switch && self.last_key_material.is_none() {
                 self.active_sek = match self.active_sek {
                     Even => Odd,
                     Odd => Even,
                     None => None,
                 };
+                self.awaiting_switch = false;
+                // the packet just encrypted was the last of the retiring
+                // generation; the new generation begins at the next sequence
+                // number, and the next commission must not retire its key
+                // until this whole generation has been acknowledged
+                self.retiring_before = Some(seq_number + 1);
             }
         }
     }
@@ -165,8 +220,21 @@ impl Encryption {
             packets_until_transmit: 0,
             packets_until_key_switch: settings.key_refresh.period(),
             last_key_material: None,
+            awaiting_switch: false,
+            retiring_before: None,
+            acked_front: None,
             rng: ChaCha12Rng::from_seed(settings.refresh_seed),
         }))
+    }
+
+    /// Feed the sender's acknowledgement front (lowest unacknowledged sequence
+    /// number) so key-retirement pacing knows when the retiring generation is
+    /// fully acknowledged and can no longer be retransmitted. See
+    /// `EncryptionState::retiring_before`.
+    pub fn on_ack_front(&mut self, acked_front: SeqNumber) {
+        if let Some(this) = self.0.as_mut() {
+            this.acked_front = Some(acked_front);
+        }
     }
 
     pub fn encrypt(
@@ -176,13 +244,17 @@ impl Encryption {
         match &mut self.0 {
             Some(this) => {
                 let (bytes, packet) = this.try_encrypt_packet(packet)?;
+                let seq_number = packet.seq_number;
 
                 this.try_schedule_pre_announcment();
-                this.try_switch_stream_keys();
+                this.try_switch_stream_keys(seq_number);
                 let km = this.try_send_key_material();
 
-                this.packets_until_pre_announcement -= 1;
-                this.packets_until_key_switch -= 1;
+                // saturating: a deferred pre-announcement holds this counter at
+                // 0 across many packets (see try_schedule_pre_announcment)
+                this.packets_until_pre_announcement =
+                    this.packets_until_pre_announcement.saturating_sub(1);
+                this.packets_until_key_switch = this.packets_until_key_switch.saturating_sub(1);
 
                 Some((bytes, packet, km))
             }
@@ -279,6 +351,10 @@ mod tests {
                     .unwrap();
 
             let mut encryption = Encryption::new(Some(settings));
+            // model a promptly-acknowledged stream so key-retirement pacing
+            // never defers (every packet uses the fixed seq 3; keep the ACK
+            // front ahead of the retiring boundary)
+            encryption.on_ack_front(SeqNumber(1000));
             let mut announced = Vec::new();
             for _ in 0..8 {
                 let (_, _, km) = encryption
@@ -293,6 +369,110 @@ mod tests {
         };
 
         assert_eq!(run(), run());
+    }
+
+    // a data packet carrying an explicit sequence number, so generation
+    // boundaries advance like a real stream
+    fn seq_packet(seq: u32) -> DataPacket {
+        DataPacket {
+            seq_number: SeqNumber(seq),
+            ..data_packet(DataEncryption::None, "deep tail")
+        }
+    }
+
+    #[test]
+    fn retired_key_breaks_decryption_without_pacing() {
+        // documents the invariant the pacing gate exists for: once the sender
+        // commissions the second-next key, the key two generations back is
+        // gone on both ends, so a packet still encrypted under it no longer
+        // decrypts. Here the ACK front is kept wide open (no pacing), so the
+        // sender rotates freely and an old packet's stored ciphertext fails.
+        let (key_settings, key_material) = fixed_key_material();
+        let key_refresh = KeyMaterialRefreshSettings::new(8, 2).unwrap();
+        let settings =
+            CipherSettings::new(&key_settings, &key_refresh, &key_material, &mut test_rng())
+                .unwrap();
+        let mut encryption = Encryption::new(Some(settings.clone()));
+        let mut decryption = Decryption::new(Some(settings));
+        encryption.on_ack_front(SeqNumber(1_000_000)); // never pace
+
+        // encrypt packet 0 and stash its ciphertext (an unacked retransmit)
+        let (_, first_ciphertext, _) = encryption.encrypt(seq_packet(0)).unwrap();
+        let first_sek = first_ciphertext.encryption;
+
+        // drive two full generations past it, delivering every KMREQ so the
+        // receiver tracks the sender's rotation
+        for seq in 1..40 {
+            let (_, _, km) = encryption.encrypt(seq_packet(seq)).unwrap();
+            if let Some(km) = km {
+                let _ = decryption.refresh_key_material(km.clone());
+                let _ = encryption.handle_key_refresh_response(km);
+            }
+        }
+
+        // the active SEK has rotated away from (and back over) the first key
+        let (_, latest, _) = encryption.encrypt(seq_packet(40)).unwrap();
+        assert_eq!(first_sek, latest.encryption, "expected ≥2 generations");
+
+        // retransmitting packet 0's stale ciphertext now decrypts to garbage
+        let recovered = decryption.decrypt(first_ciphertext);
+        assert!(
+            recovered.is_err() || recovered.unwrap().1.payload != seq_packet(0).payload,
+            "retired-key retransmission should no longer decrypt correctly"
+        );
+    }
+
+    #[test]
+    fn pacing_defers_commission_until_retiring_generation_is_acked() {
+        // the gate: with the ACK front pinned behind the retiring generation,
+        // the sender switches keys at most once (the first commission retires
+        // only the unused handshake key) and then refuses to commission the
+        // next generation — no KMREQ — until the front advances.
+        let (key_settings, key_material) = fixed_key_material();
+        let key_refresh = KeyMaterialRefreshSettings::new(8, 2).unwrap();
+        let settings =
+            CipherSettings::new(&key_settings, &key_refresh, &key_material, &mut test_rng())
+                .unwrap();
+        let mut encryption = Encryption::new(Some(settings));
+
+        // ack only the very first packets, then stall the front
+        encryption.on_ack_front(SeqNumber(1));
+
+        let mut seks: Vec<DataEncryption> = Vec::new();
+        let mut kmreqs = 0;
+        for seq in 0..64 {
+            // deliver KMRSP immediately so a switch is never blocked on the peer
+            let (_, packet, km) = encryption.encrypt(seq_packet(seq)).unwrap();
+            if !seks.contains(&packet.encryption) {
+                seks.push(packet.encryption);
+            }
+            if let Some(km) = km {
+                kmreqs += 1;
+                let _ = encryption.handle_key_refresh_response(km);
+            }
+        }
+
+        // at most one switch happened (Even, then at most Odd); crucially the
+        // second generation's commission never fired while the front was stuck
+        assert!(
+            seks.len() <= 2,
+            "key kept rotating despite the stalled ACK front: {seks:?}"
+        );
+        let kmreqs_while_stalled = kmreqs;
+
+        // advance the front past everything; the deferred commission resumes
+        encryption.on_ack_front(SeqNumber(64));
+        for seq in 64..160 {
+            let (_, _, km) = encryption.encrypt(seq_packet(seq)).unwrap();
+            if let Some(km) = km {
+                kmreqs += 1;
+                let _ = encryption.handle_key_refresh_response(km);
+            }
+        }
+        assert!(
+            kmreqs > kmreqs_while_stalled,
+            "commission never resumed after the ACK front advanced"
+        );
     }
 
     #[test]
@@ -372,6 +552,9 @@ mod tests {
             ..new_settings()
         };
         let mut encryption = Encryption::new(Some(settings.clone()));
+        // promptly-acknowledged stream: keep the ACK front past the retiring
+        // boundary so key-retirement pacing never defers a commission
+        encryption.on_ack_front(SeqNumber(1000));
         let mut decryption = Decryption::new(Some(settings.clone()));
         let original_packet = data_packet(DataEncryption::None, "test refresh_key_material");
 
@@ -437,6 +620,8 @@ mod tests {
             ..new_settings()
         };
         let mut encryption = Encryption::new(Some(settings.clone()));
+        // promptly-acknowledged stream (see refresh_key_material)
+        encryption.on_ack_front(SeqNumber(1000));
         let original_packet = data_packet(DataEncryption::None, "test refresh_key_material");
 
         let mut km_resp = None;

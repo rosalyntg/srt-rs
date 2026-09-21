@@ -33,6 +33,7 @@ pub enum Clause {
     Int2,
     Int3,
     Int4,
+    Int5,
     Ord1,
     Ord2,
     Lat1,

@@ -148,6 +148,10 @@ impl<'a> SenderContext<'a> {
             }
         }
 
+        // feed key-retirement pacing: everything below the ACK's next-expected
+        // sequence number is acknowledged and can never be retransmitted again
+        self.sender.encryption.on_ack_front(ack.ack_number());
+
         match self.sender.send_buffer.update_largest_acked_seq_number(
             ack.ack_number(),
             ack.full_ack_seq_number(),

@@ -10,6 +10,7 @@ use super::{
     report::{Clause, Grade, Report},
     PacketView,
 };
+use srt_protocol::statistics::SocketStatistics;
 use std::time::Instant;
 
 /// ## INT-1 — Delivered payloads are byte-identical to sent payloads (HARD)
@@ -113,3 +114,52 @@ pub(super) fn messages_are_single_packets(
 /// here so the envelope is complete; enabling it is a fault-model task, not an
 /// oracle change (feed `WireFate::Corrupted` and assert the payload never surfaces).
 pub(super) fn tampered_is_never_delivered(_params: &EnvelopeParams, _report: &mut Report) {}
+
+/// ## INT-5 — Key continuity: no self-inflicted decryption failures (HARD when corruption-free)
+///
+/// Every data packet the sender emits — first transmission or retransmission —
+/// must be decryptable by the key set the receiver provably holds when it
+/// arrives. A decryption failure in a run with **no wire corruption** is
+/// therefore self-inflicted: the sender rotated a key out from under data still
+/// in flight. Under CTR that surfaces as garbage delivered to the application
+/// (caught by INT-1); under GCM the tag fails, the packet is dropped and
+/// re-NAK'd forever, and a `too_late_packet_drop = false` connection wedges —
+/// a defect INT-1 cannot see because nothing is delivered.
+///
+/// The envelope states the invariant directly: when `fault.corruption` is
+/// false, `receiver_stats.rx_decrypt_errors == 0` (HARD). With a corruption
+/// fault model, decryption failures are legitimate (a flipped ciphertext byte),
+/// so the clause is inapplicable — INT-4 governs that regime instead.
+///
+/// **Deviation D21 (fixed by sender-side key-retirement pacing)**: srt-rs
+/// encrypts once at send-buffer insertion and reuses the stored ciphertext for
+/// retransmissions (as libsrt does). The 2-slot KK wire encoding means that
+/// once the sender commissions the second-next key, the key two generations
+/// back is unrecoverable; a deep retransmission tail (RTT ≫ refresh period)
+/// outlived it. The sender now defers each key commission until the send buffer
+/// has drained every packet encrypted under the key that commission would
+/// destroy (`src/protocol/encryption/mod.rs` `retiring_before`), so this cannot
+/// occur regardless of configured refresh rate.
+///
+/// Enforced at finish when `!fault.corruption`.
+pub(super) fn no_self_inflicted_decrypt_failures(
+    params: &EnvelopeParams,
+    receiver_stats: &SocketStatistics,
+    report: &mut Report,
+) {
+    if params.fault.corruption {
+        return;
+    }
+    if receiver_stats.rx_decrypt_errors != 0 {
+        report.violation(
+            Grade::Hard,
+            Clause::Int5,
+            None,
+            format!(
+                "{} decryption failure(s) with no wire corruption: the sender retired a key \
+                 while data encrypted under it was still in flight (deviation D21)",
+                receiver_stats.rx_decrypt_errors
+            ),
+        );
+    }
+}
