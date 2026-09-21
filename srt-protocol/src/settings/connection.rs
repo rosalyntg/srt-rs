@@ -111,11 +111,24 @@ impl From<options::SocketOptions> for ConnInitSettings {
                 }),
             key_negotiation: options.encryption.key_negotiation,
             crypto_mode: options.encryption.crypto_mode,
-            key_refresh: KeyMaterialRefreshSettings::new(
-                options.encryption.km_refresh.period.into(),
-                options.encryption.km_refresh.pre_announcement_period.into(),
-            )
-            .unwrap(),
+            key_refresh: {
+                let period = options.encryption.km_refresh.period.0;
+                let pre_announce = options.encryption.km_refresh.pre_announcement_period.0;
+                let flow_window = options.sender.flow_control_window_size.0;
+                // libsrt's documented constraint: the pre-announce period (which
+                // doubles as the retired-key retention window) should never be
+                // less than the flight window, or a retransmission can outlive
+                // its key. Sender-side key-retirement pacing keeps this safe even
+                // when violated, but warn so operators can widen the window.
+                if pre_announce < flow_window {
+                    log::warn!(
+                        "SRTO_KMPREANNOUNCE ({pre_announce}) is below the flow control window \
+                         ({flow_window}); key refresh will be paced by send-buffer drain to stay \
+                         correct, but libsrt recommends KMPREANNOUNCE >= SRTO_FC"
+                    );
+                }
+                KeyMaterialRefreshSettings::new(period as usize, pre_announce as usize).unwrap()
+            },
             send_latency: options.sender.peer_latency,
             recv_latency: options.receiver.latency,
             peer_idle_timeout: options.session.peer_idle_timeout,

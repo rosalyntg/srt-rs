@@ -200,6 +200,11 @@ impl AutomaticRepeatRequestAlgorithm {
                 .is_finished(self.receive_buffer.next_ack_dsn())
     }
 
+    /// See [`ReceiveBuffer::is_already_received`].
+    pub fn is_already_received(&self, seq_number: SeqNumber) -> bool {
+        self.receive_buffer.is_already_received(seq_number)
+    }
+
     pub fn unacked_packet_count(&self) -> u32 {
         self.ack_history_window
             .unacked_packet_count(self.receive_buffer.next_ack_dsn())

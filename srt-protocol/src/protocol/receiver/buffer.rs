@@ -255,6 +255,28 @@ impl ReceiveBuffer {
         min(seq_number.saturating_sub(self.seqno0), self.buffer.len())
     }
 
+    /// Whether a packet with this sequence number has already been received or
+    /// is older than the buffer — i.e. [`push_packet`](Self::push_packet) would
+    /// discard it as a duplicate or too-late copy rather than store it. The
+    /// caller uses this to drop a stale retransmission *before* decrypting it:
+    /// under key refresh the copy may be encrypted with a since-retired key
+    /// (deviation D21), and decrypting data we already hold is pointless work
+    /// that would otherwise register a spurious decryption failure.
+    pub fn is_already_received(&self, seq_number: SeqNumber) -> bool {
+        if seq_number < self.seqno0 {
+            return true; // already released or abandoned
+        }
+        match self.index_for_seqno(seq_number) {
+            // a stored Lost slot is a real gap this packet would fill; anything
+            // else present (Received/Dropped) means we will not store it again
+            Some(index) => self
+                .buffer
+                .get(index)
+                .map_or(false, |p| !matches!(p, BufferPacket::Lost(_))),
+            None => false,
+        }
+    }
+
     pub fn push_packet(
         &mut self,
         now: Instant,

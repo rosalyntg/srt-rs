@@ -126,17 +126,25 @@ impl<'a> ReceiverContext<'a> {
         self.stats.rx_data += 1;
         self.stats.rx_bytes += bytes;
 
-        let data = self
-            .receiver
-            .decryption
-            .decrypt(data)
-            .map_err(DataPacketError::DecryptionError)
-            .and_then(|(decrypted_bytes, data)| {
-                if decrypted_bytes > 0 {
-                    self.stats.rx_decrypted_data += 1;
-                }
-                self.receiver.arq.handle_data_packet(now, data)
-            });
+        // A stale retransmission of data we already hold may be encrypted with
+        // a since-retired key (deviation D21); don't decrypt it — the ARQ will
+        // recognize the sequence number as a duplicate or too-late copy and
+        // discard it, exactly as it would have after a (pointless, and under a
+        // retired key failing) decryption.
+        let decrypted = if self.receiver.arq.is_already_received(data.seq_number) {
+            Ok((0, data))
+        } else {
+            self.receiver
+                .decryption
+                .decrypt(data)
+                .map_err(DataPacketError::DecryptionError)
+        };
+        let data = decrypted.and_then(|(decrypted_bytes, data)| {
+            if decrypted_bytes > 0 {
+                self.stats.rx_decrypted_data += 1;
+            }
+            self.receiver.arq.handle_data_packet(now, data)
+        });
 
         match data {
             Ok(action) => {

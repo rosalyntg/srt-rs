@@ -62,6 +62,7 @@
 //! | D12 | FIXED: `rx_ack2_errors` counts unmatched ACK2s | CON-6 updated |
 //! | D22 | `rx_unique_data` excludes recovered first-copies (they count in `rx_retransmit_data`; libsrt's `pktRecvUniqueTotal` includes them) | CON-5 sums both |
 //! | D15 | ~~receiver-drain close may discard queued output (incl. Shutdown)~~ **FIXED**: close now drains the output queue first (`check_receive_close_timeout` takes `output_empty`; regression: `tests/shutdown_flush.rs`) | CON-3 overcount is now HARD absent DropRequests |
+//! | D21 | ~~a deep retransmission tail outlived the KM refresh window, so a retransmission encrypted under a retired key decrypted to garbage (CTR) or wedged the connection (GCM)~~ **FIXED**: sender defers each key commission until the send buffer drains every packet under the key it would retire (`src/protocol/encryption/mod.rs` `retiring_before`) | [`integrity::no_self_inflicted_decrypt_failures`] enforces INT-5 |
 //! | D17 | `in_order_delivery` flag and `SRTO_LOSSMAXTTL` wired but inert | no clause depends on them |
 //! | D20 | ten statistics fields permanently zero | CON-6 non-assertion list |
 //!
@@ -222,6 +223,11 @@ impl Oracle {
         self.report.summary.drop_request_ranges = self.ledger.drop_requests.len();
         self.report.summary.km_refresh_requests = self.ledger.wire.sender.km_refresh_requests;
 
+        integrity::no_self_inflicted_decrypt_failures(
+            &self.params,
+            receiver_stats,
+            &mut self.report,
+        );
         ordering::gaps_are_announced_drops(&self.params, &self.ledger, &mut self.report);
         completeness::every_send_accounted_once(&self.params, &self.ledger, &mut self.report);
         completeness::sender_drops_only_when_too_late(&self.params, &self.ledger, &mut self.report);
