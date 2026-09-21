@@ -169,7 +169,34 @@ impl RandomLossSimulation {
         latency: Duration,
         recv_buffer_size: PacketCount,
     ) -> (NetworkSimulator, DuplexConnection, DuplexConnection) {
-        let sender = self.new_connection_settings(start, latency);
+        self.build_inner(start, latency, recv_buffer_size, None)
+    }
+
+    /// Like [`build`](Self::build) but pins the initial sequence number, so a
+    /// test can place the stream deliberately across the 2^31 sequence wrap.
+    pub fn build_with_init_seq(
+        &mut self,
+        start: Instant,
+        latency: Duration,
+        recv_buffer_size: PacketCount,
+        init_seq_num: SeqNumber,
+    ) -> (NetworkSimulator, DuplexConnection, DuplexConnection) {
+        self.build_inner(start, latency, recv_buffer_size, Some(init_seq_num))
+    }
+
+    fn build_inner(
+        &mut self,
+        start: Instant,
+        latency: Duration,
+        recv_buffer_size: PacketCount,
+        init_seq_num: Option<SeqNumber>,
+    ) -> (NetworkSimulator, DuplexConnection, DuplexConnection) {
+        let mut sender = self.new_connection_settings(start, latency);
+        // override after new_connection_settings so the rng stream (and thus
+        // every other seeded value) is unchanged by the pin
+        if let Some(init_seq_num) = init_seq_num {
+            sender.init_seq_num = init_seq_num;
+        }
         let receiver = ConnectionSettings {
             remote: (sender.remote.ip(), sender.remote.port().wrapping_add(1)).into(),
             remote_sockid: sender.local_sockid,

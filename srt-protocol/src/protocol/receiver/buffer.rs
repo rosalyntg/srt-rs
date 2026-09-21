@@ -1267,6 +1267,104 @@ mod receive_buffer {
     }
 
     #[test]
+    fn drop_packets_across_seq_wrap() {
+        // regression: a receive window based just below the 2^31 wrap. With the
+        // old raw `saturating_sub`, `clamped_index_for_seqno` collapsed every
+        // past-the-wrap sequence number to index 0, so a wrap-crossing
+        // DropRequest silently dropped nothing. The window here spans
+        // MAX-3, MAX-2, MAX-1, [wrap], 0, 1 — six sequence numbers straddling
+        // the boundary.
+        let tsbpd = Duration::from_secs(2);
+        let start = Instant::now();
+        let init_seq_num = SeqNumber(SeqNumber::MAX - 3);
+
+        let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
+
+        // a packet five ahead (seq 1, past the wrap) opens a loss run of the
+        // five preceding sequence numbers (MAX-3 .. 1)
+        assert_eq!(
+            buf.push_packet(
+                start,
+                DataPacket {
+                    seq_number: init_seq_num + 5,
+                    message_loc: PacketLocation::LAST,
+                    payload: b"past the wrap"[..].into(),
+                    ..basic_pack()
+                },
+            ),
+            Ok(ReceivedWithLoss((init_seq_num..init_seq_num + 5).into()))
+        );
+
+        // a DropRequest covering the first three lost slots — its end (MAX-1,
+        // then +1 exclusive = wrap) lands right at the boundary. It must drop
+        // exactly the three Lost slots it covers, not zero.
+        assert_eq!(buf.drop_packets(init_seq_num..init_seq_num + 3), 3);
+
+        // a second DropRequest crossing the wrap entirely (start MAX-1, end
+        // past 0) drops the remaining two lost slots
+        assert_eq!(buf.drop_packets(init_seq_num + 3..init_seq_num + 5), 2);
+    }
+
+    #[test]
+    fn near_wrap_window_matches_far_from_wrap() {
+        // the buffer's externally observable behavior must not depend on where
+        // the window sits relative to the 2^31 wrap: run the same workload
+        // (loss, recovery, a drop, acks) against a window just below the wrap
+        // and one far from it, and assert identical outcomes.
+        fn run(init_seq_num: SeqNumber) -> (u32, usize, usize) {
+            let tsbpd = Duration::from_secs(2);
+            let start = Instant::now();
+            let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+            anchor(&mut buf, start);
+
+            // seq +4 arrives first, opening a loss run of +0..+4
+            let loss = buf.push_packet(
+                start,
+                DataPacket {
+                    seq_number: init_seq_num + 4,
+                    message_loc: PacketLocation::ONLY,
+                    payload: b"x"[..].into(),
+                    ..basic_pack()
+                },
+            );
+            let loss_count = match loss {
+                Ok(ReceivedWithLoss(list)) => list.into_iter_decompressed().count(),
+                _ => panic!("expected a loss list, got {loss:?}"),
+            };
+
+            // recover +1
+            let _ = buf.push_packet(
+                start,
+                DataPacket {
+                    seq_number: init_seq_num + 1,
+                    message_loc: PacketLocation::ONLY,
+                    payload: b"y"[..].into(),
+                    ..basic_pack()
+                },
+            );
+
+            // drop the whole lost span +0..+4 — a range that crosses the wrap
+            // when the window is based near it. Only the still-Lost slots
+            // (+0, +2, +3) are abandoned; +1 was recovered, +4 received.
+            let dropped = buf.drop_packets(init_seq_num..init_seq_num + 4);
+
+            // compare the ack DSN as an offset from the base, not its absolute
+            // value — the two runs intentionally start at different bases
+            ((buf.next_ack_dsn() - init_seq_num), loss_count, dropped)
+        }
+
+        // base the near window two below the wrap so the +0..+4 span straddles
+        // the 2^31 boundary
+        let near = run(SeqNumber(SeqNumber::MAX - 2));
+        let far = run(SeqNumber(1_000_000));
+        assert_eq!(
+            near, far,
+            "near-wrap window diverged from far-from-wrap: near={near:?} far={far:?}"
+        );
+    }
+
+    #[test]
     fn buffer_sizing() {
         let tsbpd = Duration::from_secs(2);
         let start = Instant::now();
