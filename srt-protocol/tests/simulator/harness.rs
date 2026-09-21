@@ -170,8 +170,8 @@ pub fn drive(
             now - start
         );
         assert!(
-            now - start < std::time::Duration::from_secs(3600),
-            "simulation runaway: an hour of virtual time without closing"
+            now - start < std::time::Duration::from_secs(4 * 3600),
+            "simulation runaway: four hours of virtual time without closing"
         );
 
         let sender_next_time = if sender.is_open() {

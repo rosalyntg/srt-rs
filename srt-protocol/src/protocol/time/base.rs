@@ -36,10 +36,21 @@ impl TimeBase {
         self.reference_time + (timestamp - self.reference_ts)
     }
 
+    /// Correct the mapping by the measured `drift` (positive drift means
+    /// `timestamp_from` has been running ahead of the peer's timestamps, so
+    /// the base shifts later and subsequently reported timestamps shrink by
+    /// `drift`), then re-center the reference pair on `now`.
+    ///
+    /// Re-centering is what keeps the circular 32-bit mapping valid: the
+    /// reference pair must stay within ±TimeSpan::MAX (~35.8 minutes) of the
+    /// timestamps being mapped. Callers that measure drift but choose not to
+    /// correct (an untrusted window) must still re-center — pass
+    /// `TimeSpan::ZERO`, which leaves the mapping identical for every
+    /// timestamp while advancing the epoch.
     #[allow(clippy::assign_op_pattern)]
     pub fn adjust(&mut self, now: Instant, drift: TimeSpan) {
-        self.origin_time = self.origin_time - drift;
-        self.reference_time = self.reference_time - drift;
+        self.origin_time = self.origin_time + drift;
+        self.reference_time = self.reference_time + drift;
 
         if now > self.reference_time {
             let delta = now - self.reference_time;
@@ -99,8 +110,11 @@ mod timebase {
 
             timebase.adjust(now, drift);
 
+            // positive drift means our mapping ran ahead: the instant a fixed
+            // timestamp denotes moves later by the drift, and the timestamp a
+            // fixed instant maps to shrinks by it
             let original_time = timebase.instant_from(original_ts);
-            assert_eq!(start - drift - original_time, Duration::from_micros(0));
+            prop_assert_eq!(original_time, start + drift);
 
             let ts = timebase.timestamp_from(start);
             prop_assert_eq!(ts, original_ts - drift);

@@ -265,19 +265,34 @@ impl Sub<TimeSpan> for Instant {
     type Output = Instant;
 
     fn sub(self, rhs: TimeSpan) -> Self::Output {
-        let micros = rhs.as_micros() as i64;
-        if micros > 0 {
-            self + Duration::from_micros(micros as u64)
-        } else {
-            self.checked_sub(Duration::from_micros(micros.unsigned_abs()))
-                .unwrap()
-        }
+        self + (-rhs)
     }
 }
 
 #[cfg(test)]
 mod timestamp {
     use super::*;
+
+    #[test]
+    fn instant_span_algebra() {
+        // basic operator algebra: subtracting a span is adding its negation,
+        // and adding then subtracting the same span round-trips. (This was
+        // once violated: Sub<TimeSpan> for Instant was a copy-paste of Add,
+        // so subtracting a positive span ADDED it.)
+        let base = Instant::now() + Duration::from_secs(3600);
+        let span = TimeSpan::from_millis(250);
+
+        assert_eq!(base - span, base + (-span));
+        assert_eq!(
+            base - span,
+            base.checked_sub(Duration::from_millis(250)).unwrap()
+        );
+        assert_eq!((base + span) - span, base);
+        assert_eq!((base - span) + span, base);
+
+        // negative spans mirror
+        assert_eq!(base - (-span), base + span);
+    }
 
     #[test]
     #[allow(clippy::eq_op)]

@@ -113,6 +113,14 @@ impl SynchronizedRemoteClock {
 
                 self.state = SyncState::Tracking(OnlineStats::new());
                 if stddev > self.drift_deviation_tolerance {
+                    // the window is too noisy to trust as a drift CORRECTION,
+                    // but the epoch must still advance: the circular 32-bit
+                    // mapping is only valid while the reference pair stays
+                    // within ~35.8 minutes of current time, and a sustained-
+                    // jitter link may never produce a trustworthy window
+                    // (zero drift leaves the mapping identical — this is a
+                    // pure re-centering)
+                    self.time_base.adjust(now, TimeSpan::ZERO);
                     return None;
                 }
 
@@ -145,6 +153,54 @@ mod synchronized_remote_clock {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn sustained_jitter_does_not_starve_the_wrap_reference() {
+        // the circular 32-bit timestamp mapping is only valid while the
+        // reference pair stays within ~35.8 minutes of the timestamps being
+        // mapped. The reference must therefore advance at every completed
+        // tracking window even when the drift CORRECTION is withheld (stddev
+        // above tolerance) — a sustained-jitter link that never passes the
+        // gate must not starve the epoch until instant_from wraps (~36
+        // minutes in, mapped instants jump back ~71.6 minutes: TSBPD chaos)
+        let start = Instant::now() + TimeSpan::MAX;
+        let mut clock = SynchronizedRemoteClock::new(start);
+
+        // anchor honestly at t=0 (ts runs exactly with our clock)
+        clock.synchronize(start, TimeStamp::MIN);
+
+        // 40 virtual minutes of samples, one per 100ms, alternating ±11ms
+        // jitter: every 1000-sample window has stddev ≈ 11ms > the 5ms gate,
+        // so no drift correction is ever applied
+        let mut now = start;
+        let mut ts = TimeStamp::MIN;
+        let step = Duration::from_millis(100);
+        let total_samples = (40 * 60 * 1000) / 100; // 40 min at 100ms
+        for i in 0..total_samples {
+            now += step;
+            ts = ts + TimeSpan::from_micros(step.as_micros() as i32);
+            let jitter = TimeSpan::from_millis(if i % 2 == 0 { 11 } else { -11 });
+            let adjustment = clock.synchronize(now + jitter, ts);
+            assert_eq!(
+                adjustment, None,
+                "the jitter must keep the drift gate closed (sample {i})"
+            );
+        }
+
+        // a current timestamp must map to (approximately) the current instant
+        let mapped = clock.instant_from(ts);
+        let error = if mapped > now {
+            mapped - now
+        } else {
+            now - mapped
+        };
+        assert!(
+            error < Duration::from_secs(1),
+            "wrap reference starved: a current timestamp maps {error:?} away \
+             ({} min of uptime)",
+            40
+        );
+    }
 
     #[test]
     fn poisoned_first_sample_is_corrected() {
