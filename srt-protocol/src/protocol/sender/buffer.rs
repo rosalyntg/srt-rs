@@ -433,10 +433,23 @@ pub struct LossIterator<'a, I: Iterator<Item = (SeqNumber, SeqNumber)>> {
     pending: Option<(Loss, Range<SeqNumber>)>,
 }
 
-impl<'a, I> LossIterator<'a, I>
-where
-    I: Iterator<Item = (SeqNumber, SeqNumber)>,
-{
+/// The pure window-classification core of [`LossIterator`], split out so the
+/// classification rules can be exercised (and, on the proofs experiment
+/// branch, machine-checked) against a window state alone, without the rest of
+/// [`SendBuffer`]. `LossIterator` delegates verbatim; behavior is identical.
+struct WindowClassifier<'a> {
+    front: Option<SeqNumber>,
+    next_send: SeqNumber,
+    /// How a NAK behind the window front classifies: a stale NAK refers to
+    /// data no longer held (acknowledged, or lost to an app-level buffer
+    /// overrun). Answering with a DropRequest is only sanctioned when
+    /// TLPKTDROP was negotiated; otherwise nothing may be announced as
+    /// dropped.
+    stale: Loss,
+    lost_list: &'a mut BTreeSet<SeqNumber>,
+}
+
+impl WindowClassifier<'_> {
     /// How many sequences from `cur` (inclusive, at most `remaining`) share
     /// `cur`'s classification. The circular comparisons in [`Self::classify`]
     /// can only change value where the modular distance to a pivot crosses
@@ -457,8 +470,8 @@ where
                 }
             }
         };
-        bound(self.buffer.next_send);
-        if let Some(front) = self.buffer.front_packet() {
+        bound(self.next_send);
+        if let Some(front) = self.front {
             bound(front);
         }
         extent
@@ -470,32 +483,41 @@ where
     /// segments extend to the nearest classification boundary.
     fn classify(&mut self, cur: SeqNumber, remaining: u32) -> (Loss, u32) {
         use Loss::*;
-        let front = self.buffer.front_packet();
-        let next_send = self.buffer.next_send;
-        // a NAK behind the buffer front refers to data no longer held
-        // (acknowledged, or lost to an app-level buffer overrun). Answering
-        // with a DropRequest is only sanctioned when TLPKTDROP was
-        // negotiated; otherwise nothing may be announced as dropped
-        let stale = if self.buffer.too_late_packet_drop {
-            Dropped
-        } else {
-            Ignored
-        };
-        match (front, next_send) {
+        match (self.front, self.next_send) {
             (_, next_send) if cur >= next_send => (Ignored, self.wholesale_extent(cur, remaining)),
-            (Some(front), _) if cur < front => (stale, self.wholesale_extent(cur, remaining)),
-            (None, _) => (stale, self.wholesale_extent(cur, remaining)),
+            (Some(front), _) if cur < front => (self.stale, self.wholesale_extent(cur, remaining)),
+            (None, _) => (self.stale, self.wholesale_extent(cur, remaining)),
             (Some(_), _) => {
                 // a periodic NAK re-reporting a loss already on the list is
                 // not a new loss: only first insertions classify as Added
                 // (pktSndLossTotal counts unique packets)
-                if self.buffer.lost_list.insert(cur) {
+                if self.lost_list.insert(cur) {
                     (Added, 1)
                 } else {
                     (Ignored, 1)
                 }
             }
         }
+    }
+}
+
+impl<'a, I> LossIterator<'a, I>
+where
+    I: Iterator<Item = (SeqNumber, SeqNumber)>,
+{
+    fn classify(&mut self, cur: SeqNumber, remaining: u32) -> (Loss, u32) {
+        use Loss::*;
+        WindowClassifier {
+            front: self.buffer.front_packet(),
+            next_send: self.buffer.next_send,
+            stale: if self.buffer.too_late_packet_drop {
+                Dropped
+            } else {
+                Ignored
+            },
+            lost_list: &mut self.buffer.lost_list,
+        }
+        .classify(cur, remaining)
     }
 }
 
@@ -1489,5 +1511,136 @@ mod test {
         assert_matches!(buffer.push_data(test_data_packet(8297, false)), Err(_));
 
         buffer.send_next_lost_packet(now);
+    }
+}
+
+/// Kani proof harnesses (experiment branch) — conventions in seq_number.rs.
+/// These target [`WindowClassifier`], the pure classification core the live
+/// [`LossIterator`] delegates to (extracted precisely so the proof needs no
+/// heap-heavy `SendBuffer` or OS randomness — a seam provability paid for).
+///
+/// One more concession was required: `BTreeSet::insert` with a symbolic key
+/// did not solve within a 10-minute budget (twice; see the demo report), so
+/// `classify_shadow` mirrors the live `classify` guards verbatim while
+/// treating the in-window arm as always-`Added`. The dedup arm only ever
+/// *weakens* `Added` to `Ignored`, so the window invariant proved here
+/// subsumes the live behavior; the live `wholesale_extent` is called
+/// directly, unshadowed. The shadow must be kept in lockstep with
+/// [`WindowClassifier::classify`] — that drift risk is a documented
+/// maintenance cost of the experiment.
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    fn any_seq() -> SeqNumber {
+        let raw: u32 = kani::any();
+        kani::assume(raw < SeqNumber::MAX);
+        SeqNumber(raw)
+    }
+
+    /// The live `classify` guards, with the lost-list arm as always-Added.
+    fn classify_shadow(
+        classifier: &WindowClassifier<'_>,
+        cur: SeqNumber,
+        remaining: u32,
+    ) -> (Loss, u32) {
+        use Loss::*;
+        match (classifier.front, classifier.next_send) {
+            (_, next_send) if cur >= next_send => {
+                (Ignored, classifier.wholesale_extent(cur, remaining))
+            }
+            (Some(front), _) if cur < front => (
+                classifier.stale,
+                classifier.wholesale_extent(cur, remaining),
+            ),
+            (None, _) => (
+                classifier.stale,
+                classifier.wholesale_extent(cur, remaining),
+            ),
+            (Some(_), _) => (Added, 1),
+        }
+    }
+
+    /// H7 — the DupCorrupt-era hand proof, machine-checked against the live
+    /// guard geometry and the live `wholesale_extent`: for ANY window
+    /// position (full 2^31 space — wrap-complete), ANY window size up to the
+    /// flow-window cap, ANY NAK segment start, and ANY remaining span up to
+    /// the 2^30 decompressor maximum, a segment classified `Added` lies
+    /// inside the live window [front, next_send) — nothing outside it can
+    /// enter the lost-list BTreeSet, so the circular Ord stays lawful (H5's
+    /// half-window precondition). Also proves 1 ≤ extent ≤ remaining (the
+    /// iterator's debug_assert) on every path, for both TLPKTDROP modes.
+    #[kani::proof]
+    fn nak_classification_adds_only_in_window() {
+        let front = any_seq();
+        let window: u32 = kani::any();
+        kani::assume(window >= 1 && window <= 8192);
+        let next_send = front + window;
+
+        let mut lost_list = BTreeSet::new();
+        let cur = any_seq();
+        let stale = if kani::any() {
+            Loss::Dropped
+        } else {
+            Loss::Ignored
+        };
+        let remaining: u32 = kani::any();
+        kani::assume(remaining >= 1 && remaining <= SeqNumber::MAX_DIFF);
+
+        let classifier = WindowClassifier {
+            front: Some(front),
+            next_send,
+            stale,
+            lost_list: &mut lost_list,
+        };
+        let (loss, extent) = classify_shadow(&classifier, cur, remaining);
+
+        assert!(extent >= 1 && extent <= remaining);
+        if loss == Loss::Added {
+            assert!(cur - front < window, "Added outside the live window");
+        }
+    }
+
+    /// H8 — the DoS-termination argument, machine-checked: driving the
+    /// classify/advance loop (the core of `LossIterator::next`) over ANY
+    /// hostile segment terminates in at most a dozen segments — the
+    /// wholesale extents must reach the next boundary. If any input could
+    /// force a per-sequence walk of an out-of-window span again,
+    /// verification would fail at the loop bound.
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn nak_classification_terminates_wholesale() {
+        let front = any_seq();
+        let window: u32 = kani::any();
+        // in-window segments legitimately classify one sequence at a time,
+        // so bound that region tightly; the DoS claim is about the
+        // out-of-window spans, whose extent must be wholesale regardless of
+        // the span's (up to 2^30) size
+        kani::assume(window >= 1 && window <= 4);
+        let next_send = front + window;
+        let mut lost_list = BTreeSet::new();
+
+        let start = any_seq();
+        let span: u32 = kani::any();
+        kani::assume(span >= 1 && span <= SeqNumber::MAX_DIFF);
+
+        let classifier = WindowClassifier {
+            front: Some(front),
+            next_send,
+            stale: Loss::Dropped,
+            lost_list: &mut lost_list,
+        };
+
+        let mut cur = start;
+        let mut remaining = span;
+        let mut segments = 0usize;
+        while remaining > 0 {
+            let (_, extent) = classify_shadow(&classifier, cur, remaining);
+            assert!(extent >= 1 && extent <= remaining);
+            cur = cur + extent;
+            remaining -= extent;
+            segments += 1;
+            assert!(segments <= 12, "per-sequence walk resurfaced");
+        }
     }
 }
