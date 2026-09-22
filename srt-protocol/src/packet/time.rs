@@ -191,7 +191,10 @@ impl Div<i32> for TimeSpan {
     type Output = TimeSpan;
 
     fn div(self, rhs: i32) -> Self::Output {
-        Self(self.0 / rhs)
+        // saturating like the other operators: i32::MIN / -1 overflows i32
+        // (found by the timespan_ops_never_panic Kani harness); division by
+        // zero remains a caller-contract violation
+        Self(self.0.saturating_div(rhs))
     }
 }
 
@@ -292,6 +295,13 @@ mod timestamp {
 
         // negative spans mirror
         assert_eq!(base - (-span), base + span);
+    }
+
+    #[test]
+    fn div_saturates_at_min_by_negative_one() {
+        // i32::MIN / -1 overflows i32; Div must saturate like the other
+        // operators (found by the Kani proofs experiment)
+        assert_eq!(TimeSpan::MIN / -1, TimeSpan::MAX);
     }
 
     #[test]
