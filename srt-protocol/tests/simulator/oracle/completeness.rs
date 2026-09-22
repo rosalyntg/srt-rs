@@ -270,4 +270,43 @@ pub(super) fn delivery_progress(params: &EnvelopeParams, ledger: &Ledger, report
         }
         previous = Some((delivery.at, send_at));
     }
+
+    // Mass-stagnation: the pairwise check above is blind to deliveries that
+    // simply STOP — the receiver goes deaf, the sender's too-late machinery
+    // "legalizes" every gap with DropRequests, the run closes promptly, and
+    // 59% of the stream reads as sanctioned drops plus a legal tail (the key-
+    // divergence wedge delivered 822 of 2000 and passed). Time bounds cannot
+    // catch it either: a short test's send phase can end well inside any
+    // honest watchdog. Counts can: each send has the whole latency budget of
+    // retransmission rounds, so under a few-percent fault model the chance
+    // that N *consecutive* sends all fail is ~p^(rounds·N) — a long run of
+    // consecutive never-delivered sends is impossible as weather and can only
+    // be systemic (key divergence, a wedged buffer, a dead path). The bound
+    // is deliberately generous (correlated-loss bursts span dozens of
+    // packets, not hundreds). Lossless runs are COMP-3's business.
+    if !params.fault.lossless() {
+        let longest_run = ledger
+            .sends
+            .iter()
+            .fold((0usize, 0usize), |(longest, current), send| {
+                if send.delivered_at.is_none() {
+                    (longest.max(current + 1), current + 1)
+                } else {
+                    (longest, 0)
+                }
+            })
+            .0;
+        if longest_run > params.max_undelivered_run {
+            report.violation(
+                Grade::Hard,
+                Clause::Comp5,
+                None,
+                format!(
+                    "{longest_run} consecutive sends were never delivered (bound {}): runs this \
+                     long cannot be fault-model weather — delivery systemically stagnated",
+                    params.max_undelivered_run
+                ),
+            );
+        }
+    }
 }

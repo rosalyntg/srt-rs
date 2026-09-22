@@ -63,6 +63,7 @@
 //! | D22 | `rx_unique_data` excludes recovered first-copies (they count in `rx_retransmit_data`; libsrt's `pktRecvUniqueTotal` includes them) | CON-5 sums both |
 //! | D15 | ~~receiver-drain close may discard queued output (incl. Shutdown)~~ **FIXED**: close now drains the output queue first (`check_receive_close_timeout` takes `output_empty`; regression: `tests/shutdown_flush.rs`) | CON-3 overcount is now HARD absent DropRequests |
 //! | D21 | ~~a deep retransmission tail outlived the KM refresh window, so a retransmission encrypted under a retired key decrypted to garbage (CTR) or wedged the connection (GCM)~~ **FIXED**: sender defers each key commission until the send buffer drains every packet under the key it would retire (`src/protocol/encryption/mod.rs` `retiring_before`) | [`integrity::no_self_inflicted_decrypt_failures`] enforces INT-5 |
+//! | D23 | ~~the receiver installed any keywrap-valid KM message, but the salt's first 8 bytes (the nonce base) and the cipher field are covered by no integrity check: a corrupted KMREQ duplicate changed the salt, poisoned every subsequent nonce, and the deaf receiver's frozen ACK front deferred the refresh that used to heal it~~ **FIXED**: salt and cipher are session constants — a mid-session change is rejected (`refresh_key_material`: `SaltChanged`/`CipherChanged`) | COMP-5's mass-stagnation bound catches any such wedge; INT-5's ratio bound flags disproportionate decrypt failures softly |
 //! | D17 | `in_order_delivery` flag and `SRTO_LOSSMAXTTL` wired but inert | no clause depends on them |
 //! | D20 | ten statistics fields permanently zero | CON-6 non-assertion list |
 //!
@@ -225,6 +226,7 @@ impl Oracle {
 
         integrity::no_self_inflicted_decrypt_failures(
             &self.params,
+            self.ledger.wire.sender.data_delivered_to_peer as usize,
             receiver_stats,
             &mut self.report,
         );

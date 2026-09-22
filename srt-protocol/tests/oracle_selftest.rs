@@ -23,6 +23,7 @@ fn params(start: Instant, fault: FaultModel) -> EnvelopeParams {
         fault,
         latency_tolerance: Duration::from_millis(300),
         early_tolerance: Duration::from_millis(6),
+        max_undelivered_run: 64,
         quiescence_slack: Duration::from_secs(1),
         orphan_close_bound: Duration::from_secs(120),
         mean_rtt_hint: Duration::ZERO,
@@ -210,6 +211,70 @@ fn self_inflicted_decrypt_failure_fires_int_5() {
     receiver.rx_decrypt_errors = 1;
     let report = oracle.finish(start, &stats(), &receiver);
     assert!(hard_clauses(&report).contains(&Clause::Int5));
+}
+
+#[test]
+fn mass_delivery_stagnation_fires_comp_5() {
+    // deliveries that simply stop — every later send never delivered — must
+    // fire the mass-stagnation bound even though the pairwise watchdog sees
+    // no delivery pair and the run closes promptly (the key-divergence wedge)
+    let start = Instant::now();
+    let mut oracle = Oracle::new(params(start, lossy()));
+    let mut now = start;
+    for i in 0..100u32 {
+        now = start + Duration::from_millis(u64::from(i) * 10);
+        let payload = i.to_string().into_bytes();
+        oracle.on_app_send(now, &Bytes::copy_from_slice(&payload));
+        let packet = data_packet(100 + i, &payload);
+        oracle.on_wire_packet(
+            Side::Sender,
+            now,
+            &packet,
+            WireFate::Delivered {
+                at: now + Duration::from_millis(1),
+            },
+        );
+        oracle.on_packet_ingested(Side::Receiver, &packet);
+        // the receiver goes deaf after the 10th send: nothing else delivers
+        if i < 10 {
+            oracle.on_app_deliver(now + LATENCY, now, &Bytes::copy_from_slice(&payload));
+        }
+    }
+    oracle.on_app_send_closed(now);
+    oracle.on_closed(Side::Sender, now + Duration::from_millis(20));
+    oracle.on_closed(Side::Receiver, now + Duration::from_millis(30));
+    let report = oracle.finish(now + Duration::from_millis(40), &stats(), &stats());
+    assert!(
+        hard_clauses(&report).contains(&Clause::Comp5),
+        "90 consecutive undelivered sends must fire the stagnation bound: {report:?}"
+    );
+}
+
+#[test]
+fn disproportionate_decrypt_failures_breach_int_5_softly() {
+    // in a corruption run, decrypt failures must scale with the corruption
+    // rate; a receiver failing on most of the stream is key divergence
+    let start = Instant::now();
+    let fault = FaultModel {
+        corruption: true,
+        corruption_rate: 0.02,
+        ..lossy()
+    };
+    let (oracle, now) = compliant_run(start, 5, fault);
+    let (sender, mut receiver) = matching_stats(5);
+    receiver.rx_decrypt_errors = 500; // ~0.02×5 expected; 500 is divergence
+    let report = oracle.finish(now, &sender, &receiver);
+    assert!(
+        report
+            .soft
+            .iter()
+            .any(|violation| violation.clause == Clause::Int5),
+        "disproportionate decrypt failures must breach INT-5 softly: {report:?}"
+    );
+    assert!(
+        !hard_clauses(&report).contains(&Clause::Int5),
+        "the ratio clause is soft, not hard: {report:?}"
+    );
 }
 
 #[test]

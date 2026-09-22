@@ -144,21 +144,48 @@ pub(super) fn tampered_is_never_delivered(_params: &EnvelopeParams, _report: &mu
 /// Enforced at finish when `!fault.corruption`.
 pub(super) fn no_self_inflicted_decrypt_failures(
     params: &EnvelopeParams,
+    delivered_data_packets: usize,
     receiver_stats: &SocketStatistics,
     report: &mut Report,
 ) {
-    if params.fault.corruption {
+    if !params.fault.corruption {
+        if receiver_stats.rx_decrypt_errors != 0 {
+            report.violation(
+                Grade::Hard,
+                Clause::Int5,
+                None,
+                format!(
+                    "{} decryption failure(s) with no wire corruption: the sender retired a key \
+                     while data encrypted under it was still in flight (deviation D21)",
+                    receiver_stats.rx_decrypt_errors
+                ),
+            );
+        }
         return;
     }
-    if receiver_stats.rx_decrypt_errors != 0 {
+
+    // Under a corruption fault model, each arriving data packet fails
+    // decryption independently with ~the corruption rate — so the error count
+    // must scale with that rate, not with the stream. A receiver failing on
+    // *every* packet (key divergence: a corrupted KM poisoned the key set or
+    // nonce salt) drowns in errors instead; the generous 8× factor plus an
+    // absolute floor keeps honest statistical excursions quiet. SOFT: a ratio
+    // heuristic, recorded for review rather than failing the run — the HARD
+    // catch for a divergence wedge is COMP-5's terminal-stall check.
+    let expected = params.fault.corruption_rate * delivered_data_packets as f64;
+    let bound = (8.0 * expected) as u64 + 32;
+    if receiver_stats.rx_decrypt_errors > bound {
         report.violation(
-            Grade::Hard,
+            Grade::Soft,
             Clause::Int5,
             None,
             format!(
-                "{} decryption failure(s) with no wire corruption: the sender retired a key \
-                 while data encrypted under it was still in flight (deviation D21)",
-                receiver_stats.rx_decrypt_errors
+                "{} decryption failures, but ~{expected:.0} expected from the corruption rate \
+                 ({:.1}%) over {delivered_data_packets} arriving data packets (bound {bound}): \
+                 decrypt failures this far out of proportion suggest key divergence, not \
+                 corruption",
+                receiver_stats.rx_decrypt_errors,
+                params.fault.corruption_rate * 100.0,
             ),
         );
     }

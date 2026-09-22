@@ -90,14 +90,21 @@ fn full_lifecycle_gcm_bursty() {
 #[test]
 fn full_lifecycle_gcm_duplication_and_corruption() {
     // every pinned seed below is a regression: each once panicked, hung, or
-    // failed the envelope. In order: a corrupted conclusion KM rejected the
-    // handshake (BadSecret — now retried); a corrupted control timestamp
-    // anchored the TSBPD clock ~900ms off (LAT-1 storm); a wrap-crossing
-    // DropRequest range panicked the oracle ledger's BTreeMap::range; hostile
-    // ACK RTT variance overflowed RTO arithmetic; a KK-bit downgrade bypassed
-    // GCM auth and livelocked the release timer; a corrupted KM key-flags
-    // byte reached aes_unwrap, and a corrupted DropRequest range inverted
+    // failed the envelope. In order: a corrupted control packet read as a
+    // spurious Shutdown and ended the stream early (legal; the workload
+    // asserts now scale to the lived stream); a corrupted KMREQ duplicate's
+    // salt poisoned the receiver's nonces and wedged it deaf (D23 — salt is
+    // now a session constant, and COMP-5's mass-stagnation bound would catch
+    // any such wedge); a corrupted conclusion KM rejected the handshake
+    // (BadSecret — now retried); a corrupted control timestamp anchored the
+    // TSBPD clock ~900ms off (LAT-1 storm); a wrap-crossing DropRequest range
+    // panicked the oracle ledger's BTreeMap::range; hostile ACK RTT variance
+    // overflowed RTO arithmetic; a KK-bit downgrade bypassed GCM auth and
+    // livelocked the release timer; a corrupted KM key-flags byte reached
+    // aes_unwrap, and a corrupted DropRequest range inverted
     // ReceiveBuffer::drop_packets' clamped indices
+    do_full_lifecycle(6066733560015614002, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(17553940596858320990, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(17440425835683864212, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(14762902539885138953, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(4608419048134503994, 2000, Crypto::Gcm, Net::DupCorrupt);
@@ -282,6 +289,7 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
             correlated: net == Net::Bursty,
             duplication: net == Net::DupCorrupt,
             corruption: net == Net::DupCorrupt,
+            corruption_rate: if net == Net::DupCorrupt { 0.02 } else { 0.0 },
         },
     );
     params.early_tolerance += rtt;
@@ -313,15 +321,35 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
     );
     report.assert_ok();
 
-    // workload expectations
+    // Control packets are unauthenticated, so under the corruption fault model
+    // a flipped byte can turn one into a spurious Shutdown and legally end the
+    // connection mid-stream (libsrt behaves identically; on a real network the
+    // UDP checksum absorbs most of these). The envelope still holds — the
+    // oracle checked it above — but the throughput expectations only make
+    // sense for the part of the stream the connection lived to carry.
+    let effective = report.summary.app_sends;
+    let terminated_early = effective < packets;
+    if terminated_early {
+        assert_eq!(
+            net,
+            Net::DupCorrupt,
+            "only wire corruption may terminate the stream early \
+             (sent {effective} of {packets})"
+        );
+        println!(
+            "note: connection died after {effective} of {packets} sends \
+             (a corrupted control packet can read as Shutdown)"
+        );
+    }
+
+    // workload expectations, against what was actually submitted
     assert!(
-        total_recvd > packets * 2 / 3,
+        total_recvd > effective * 2 / 3,
         "received {total_recvd} packets, expected > {}",
-        packets * 2 / 3
+        effective * 2 / 3
     );
-    assert_eq!(report.summary.app_sends, packets);
     assert_eq!(report.summary.app_deliveries, total_recvd);
-    if crypto != Crypto::None {
+    if crypto != Crypto::None && !terminated_early {
         assert!(
             report.summary.km_refresh_requests > 5,
             "expected many key refreshes, saw {}",
