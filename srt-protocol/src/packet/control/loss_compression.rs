@@ -149,6 +149,54 @@ pub fn decompress_loss_list<I: Iterator<Item = u32>>(loss_list: I) -> Decompress
     }
 }
 
+/// Decompresses to inclusive `(start, end)` ranges instead of individual
+/// sequence numbers (`end == start` for singletons).
+///
+/// Yields exactly the ranges whose expansion [`DecompressLossList`] would
+/// yield (malformed loops degrade to their start alone, identically) — but in
+/// O(words) rather than O(total span). A parse-valid hostile NAK may encode a
+/// loop spanning up to 2^30 sequence numbers in 8 bytes (the antipode
+/// tie-break admits exactly MAX_DIFF); consumers that iterated per-sequence
+/// turned that into a CPU DoS (~10^9 iterations per datagram), so
+/// window-classifying consumers must use this form.
+pub struct DecompressRanges<I> {
+    iterator: I,
+}
+
+impl<I: Iterator<Item = u32>> Iterator for DecompressRanges<I> {
+    type Item = (SeqNumber, SeqNumber);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = self.iterator.next()?;
+        if next & (1 << 31) != 0 {
+            let start = SeqNumber::new_truncate(next);
+            match self.iterator.next() {
+                // only a (circularly) forward range is a loop; a malformed
+                // range is treated as its start alone
+                Some(end) => {
+                    let end = SeqNumber::new_truncate(end);
+                    if end > start {
+                        Some((start, end))
+                    } else {
+                        Some((start, start))
+                    }
+                }
+                // an unterminated range is treated as its start alone
+                None => Some((start, start)),
+            }
+        } else {
+            let seq = SeqNumber::new_truncate(next);
+            Some((seq, seq))
+        }
+    }
+}
+
+pub fn decompress_loss_ranges<I: Iterator<Item = u32>>(loss_list: I) -> DecompressRanges<I> {
+    DecompressRanges {
+        iterator: loss_list,
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -241,7 +289,59 @@ mod test {
                 // arbitrary (unvalidated) input must never panic or hang
                 let _ = decompress_loss_list(words.iter().copied()).take(1 << 16).count();
             }
+
+            #[test]
+            fn range_decompression_matches_per_seq(
+                base in 0..SeqNumber::MAX,
+                words in proptest::collection::vec((any::<bool>(), 0u32..512), 0..20),
+            ) {
+                // the range form must describe exactly the sequences the
+                // per-seq form yields — including malformed loops (backwards,
+                // unterminated, loop-bit on the end word) and ranges crossing
+                // the sequence wrap (base near MAX). Seqs cluster within 512
+                // of a random base so expanding ranges for comparison is cheap
+                // while hostile shapes (end before start, etc.) still occur.
+                let words: Vec<u32> = words
+                    .iter()
+                    .map(|&(loop_bit, offset)| {
+                        (SeqNumber(base) + offset).as_raw() | u32::from(loop_bit) << 31
+                    })
+                    .collect();
+                let per_seq: Vec<SeqNumber> =
+                    decompress_loss_list(words.iter().copied()).collect();
+                let expanded: Vec<SeqNumber> = decompress_loss_ranges(words.iter().copied())
+                    .flat_map(|(start, end)| {
+                        let count = (end - start) + 1;
+                        (0..count).map(move |o| start + o)
+                    })
+                    .collect();
+                prop_assert_eq!(per_seq, expanded);
+            }
         }
+    }
+
+    #[test]
+    fn antipode_range_spans_exactly_half_the_space() {
+        // at a modular distance of exactly MAX_DIFF the circular Ord
+        // tie-breaks on raw values, so `end > start` holds for raw-ascending
+        // antipodal pairs: the largest parse-valid loop spans MAX_DIFF + 1
+        // sequences (2^30 + 1), one more than the "< half the space" intuition
+        // (found by the nak_handling fuzz target)
+        let ranges: Vec<_> =
+            decompress_loss_ranges([ONE, SeqNumber::MAX_DIFF].iter().copied()).collect();
+        assert_eq!(ranges, vec![(SeqNumber(0), SeqNumber(SeqNumber::MAX_DIFF))]);
+        // the raw-descending antipodal pair tie-breaks the other way: not a
+        // loop — the start stands alone and the malformed end word is consumed
+        // and discarded, exactly as the per-seq decompressor treats it
+        let ranges: Vec<_> =
+            decompress_loss_ranges([SeqNumber::MAX_DIFF | ONE, 0].iter().copied()).collect();
+        assert_eq!(
+            ranges,
+            vec![(
+                SeqNumber(SeqNumber::MAX_DIFF),
+                SeqNumber(SeqNumber::MAX_DIFF)
+            )]
+        );
     }
 
     #[test]

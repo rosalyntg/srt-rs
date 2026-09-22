@@ -24,7 +24,7 @@ use crate::{
 
 use super::*;
 
-use loss_compression::{compress_loss_list, decompress_loss_list};
+use loss_compression::{compress_loss_list, decompress_loss_list, decompress_loss_ranges};
 
 /// A UDP packet carrying control information
 ///
@@ -952,6 +952,13 @@ impl CompressedLossList {
 
     pub fn into_iter_decompressed(self) -> impl Iterator<Item = SeqNumber> {
         decompress_loss_list(self.0.into_iter())
+    }
+
+    /// Inclusive `(start, end)` ranges, in O(words) regardless of span — the
+    /// form window-classifying consumers must use (see
+    /// [`loss_compression::DecompressRanges`] for the DoS rationale).
+    pub fn into_iter_decompressed_ranges(self) -> impl Iterator<Item = (SeqNumber, SeqNumber)> {
+        decompress_loss_ranges(self.0.into_iter())
     }
 }
 
