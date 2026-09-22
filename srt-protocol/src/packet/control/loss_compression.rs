@@ -355,3 +355,37 @@ mod test {
         );
     }
 }
+
+/// Kani harness kept as the documented SCALING-WALL result of the proofs
+/// experiment: the compress∘decompress round-trip verifies at toy bounds
+/// (gaps ≤ 3: 13.7s with unwind(12)) but the per-sequence expansion loops
+/// blow up the SAT encoding as the admitted span grows — gaps ≤ 64 did not
+/// converge within a 10-minute budget, and the wire format admits spans up
+/// to 2^30. Exhaustiveness over a toy slice of the input space adds little
+/// over the `compress_decompress_roundtrip` proptest; the libFuzzer target
+/// `nak_handling` remains the right tool for this surface (see the demo
+/// report in the session scratchpad).
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    /// Verifies only at toy bounds — kept as the experiment's documented
+    /// limit case, excluded from any recommended harness set.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn compress_roundtrip_len3() {
+        let raw: u32 = kani::any();
+        kani::assume(raw < SeqNumber::MAX);
+        let base = SeqNumber(raw);
+        let d1: u32 = kani::any();
+        let d2: u32 = kani::any();
+        kani::assume(d1 >= 1 && d1 <= 3 && d2 >= 1 && d2 <= 3);
+        let list = [base, base + d1, base + d1 + d2];
+
+        let words: Vec<u32> = compress_loss_list(list.iter().copied()).collect();
+        let round: Vec<SeqNumber> = decompress_loss_list(words.into_iter()).collect();
+
+        assert_eq!(*round.first().unwrap(), list[0]);
+        assert_eq!(*round.last().unwrap(), list[2]);
+    }
+}

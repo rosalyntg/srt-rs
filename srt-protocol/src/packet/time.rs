@@ -343,3 +343,31 @@ mod timestamp {
         );
     }
 }
+
+/// Kani proof harnesses (experiment branch) — see seq_number.rs for the
+/// conventions. Inert under normal builds.
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    /// H6 — every TimeSpan operator is panic-free over its full input space
+    /// (the saturating forms introduced after the RTO-overflow bug). `Div` is
+    /// excluded at zero: it is documented as an internal, non-wire-reachable
+    /// API and division by zero is a caller bug by contract.
+    /// Input space: all (a, b, k) i32 triples (k ≠ 0 for Div).
+    #[kani::proof]
+    fn timespan_ops_never_panic() {
+        let a = TimeSpan::from_micros(kani::any());
+        let b = TimeSpan::from_micros(kani::any());
+        let k: i32 = kani::any();
+
+        let _ = a + b;
+        let _ = a - b;
+        let _ = -a;
+        let _ = a * k;
+        let _ = k * a;
+        if k != 0 {
+            let _ = a / k;
+        }
+    }
+}
