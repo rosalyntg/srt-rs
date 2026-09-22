@@ -70,8 +70,28 @@ impl Decryption {
         &mut self,
         keying_material: KeyingMaterialMessage,
     ) -> Result<Option<KeyingMaterialMessage>, KeyMaterialError> {
-        let (stream_keys, key_settings) = self.0.as_mut().ok_or(KeyMaterialError::NoKeys)?;
-        *stream_keys = StreamEncryptionKeys::unwrap_from(key_settings, &keying_material)?;
+        use KeyMaterialError::*;
+        let (stream_keys, key_settings) = self.0.as_mut().ok_or(NoKeys)?;
+
+        // Salt and cipher are session constants: KM refresh rotates SEKs only
+        // (HaiCrypt never regenerates the salt mid-session). The keywrap
+        // integrity check cannot vouch for either — its KEK derives from the
+        // salt's LAST 8 bytes, while the FIRST 8 (the nonce base, which a
+        // corrupted-in-flight copy can silently alter) and the cipher field
+        // are covered by nothing. Accepting a changed salt poisons the nonce
+        // of every subsequent packet: the receiver goes permanently deaf, and
+        // since a deaf receiver stops advancing the ACK front, key-retirement
+        // pacing (deviation D21) would defer the refresh that used to
+        // accidentally heal it. Reject; the peer's KMREQ retry converges.
+        if keying_material.cipher != stream_keys.cipher() {
+            return Err(CipherChanged(stream_keys.cipher(), keying_material.cipher));
+        }
+        if keying_material.salt.as_slice() != stream_keys.salt().as_slice() {
+            return Err(SaltChanged);
+        }
+
+        let new_keys = StreamEncryptionKeys::unwrap_from(key_settings, &keying_material)?;
+        *stream_keys = new_keys;
         Ok(Some(keying_material))
     }
 }
@@ -378,6 +398,57 @@ mod tests {
             seq_number: SeqNumber(seq),
             ..data_packet(DataEncryption::None, "deep tail")
         }
+    }
+
+    #[test]
+    fn km_refresh_rejects_session_constant_changes() {
+        // The AES keywrap integrity check only covers the wrapped keys (its
+        // KEK derives from the salt's LAST 8 bytes); the salt's first 8 bytes
+        // — which feed the CTR/GCM nonce — and the cipher field are
+        // authenticated by nothing. Both are session constants in the
+        // reference implementation (KM refresh rotates SEKs only), so a
+        // mid-session KM message that changes either is invalid: accepting a
+        // corrupted duplicate's salt poisons every subsequent nonce and the
+        // receiver goes permanently deaf.
+        let settings = CipherSettings {
+            key_refresh: KeyMaterialRefreshSettings::new(8, 2).unwrap(),
+            ..new_settings()
+        };
+        let mut encryption = Encryption::new(Some(settings.clone()));
+        encryption.on_ack_front(SeqNumber(1_000_000));
+        let mut decryption = Decryption::new(Some(settings));
+
+        // drive to the first legitimate refresh and capture its message
+        let km = (0..8)
+            .find_map(|seq| encryption.encrypt(seq_packet(seq)).unwrap().2)
+            .expect("a KMREQ within one period");
+
+        // a corrupted duplicate: same wrapped keys, one flipped salt byte in
+        // the unauthenticated region (the KEK bytes are untouched, so the
+        // keywrap check alone cannot catch it)
+        let mut salt_corrupted = km.clone();
+        salt_corrupted.salt[0] ^= 0x40;
+        assert!(
+            decryption.refresh_key_material(salt_corrupted).is_err(),
+            "a mid-session salt change must be rejected"
+        );
+
+        // a corrupted duplicate flipping the cipher field
+        let mut cipher_corrupted = km.clone();
+        cipher_corrupted.cipher = CipherType::Gcm;
+        assert!(
+            decryption.refresh_key_material(cipher_corrupted).is_err(),
+            "a mid-session cipher change must be rejected"
+        );
+
+        // the clean message still installs (same salt, same cipher)
+        assert_eq!(
+            decryption.refresh_key_material(km.clone()),
+            Ok(Some(km.clone())),
+            "the legitimate refresh must still be accepted"
+        );
+        // and re-installing it is idempotent (sender retries until KMRSP)
+        assert_eq!(decryption.refresh_key_material(km.clone()), Ok(Some(km)));
     }
 
     #[test]

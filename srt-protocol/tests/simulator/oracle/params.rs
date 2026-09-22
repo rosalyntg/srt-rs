@@ -13,9 +13,11 @@
 //! |   | DropRequests outright; COMP-5 uses the retransmission-rounds bound |
 //! |   | (quasi-reliable since the D1 fix) |
 //! | `encrypted` | INT-1 payload identity still holds (payloads compared end-to-end, |
-//! |   | plaintext at both edges); INT-4 (tamper rejection) applies only with |
-//! |   | `fault.corruption`, which no current fault model produces |
-//! | `fault.corruption / duplication` | reserved for future fault models |
+//! |   | plaintext at both edges); INT-4 (tamper rejection) applies with |
+//! |   | `fault.corruption` (the DupCorrupt model) |
+//! | `fault.corruption` | INT-5 flips from the hard zero-decrypt-failure clause to the |
+//! |   | soft proportionality bound (errors scale with `corruption_rate`); |
+//! |   | COMP-5's mass-stagnation bound applies to every lossy model |
 
 use std::time::{Duration, Instant};
 
@@ -28,9 +30,13 @@ pub struct FaultModel {
     pub loss_rate: f64,
     /// Per-packet independent delay implies wire reordering is possible.
     pub reorder: bool,
-    /// Payload/header corruption (no current model produces this).
+    /// Payload/header corruption (the DupCorrupt fault model byte-flips 2%).
     pub corruption: bool,
-    /// Packet duplication (no current model produces this).
+    /// Per-packet corruption probability when `corruption` is set. Feeds the
+    /// INT-5 proportionality bound: decrypt failures in a corruption run
+    /// should scale with this rate, not with the stream.
+    pub corruption_rate: f64,
+    /// Packet duplication (the DupCorrupt fault model duplicates 2%).
     pub duplication: bool,
     /// Loss/delay vary smoothly over time (bursts) rather than i.i.d.
     pub correlated: bool,
@@ -70,6 +76,12 @@ pub struct EnvelopeParams {
     /// LAT-1 (lower bound) tolerance. Default 6ms: the receiver's hardcoded 5ms
     /// `tsbpd_tolerance` (`receiver/buffer.rs:195`) plus 1ms timer granularity.
     pub early_tolerance: Duration,
+    /// COMP-5 mass-stagnation bound: the longest tolerated run of consecutive
+    /// never-delivered sends in a faulty (non-lossless) run. Each send gets a
+    /// full latency budget of retransmission rounds, so honest fault-model
+    /// weather produces short runs (correlated bursts span dozens of packets);
+    /// anything longer is systemic — key divergence, a wedged buffer.
+    pub max_undelivered_run: usize,
     /// QUI-1 scheduling slack added on top of the structural close bound.
     pub quiescence_slack: Duration,
     /// QUI-1 fallback bound for a peer that never receives the Shutdown packet
@@ -96,6 +108,7 @@ impl EnvelopeParams {
             fault,
             latency_tolerance: Duration::from_millis(300),
             early_tolerance: Duration::from_millis(6),
+            max_undelivered_run: 64,
             quiescence_slack: Duration::from_secs(1),
             orphan_close_bound: Duration::from_secs(120),
             mean_rtt_hint: Duration::ZERO,

@@ -35,6 +35,12 @@ pub enum KeyMaterialError {
     InvalidInitializationVector(WrapInitializationVector),
     InvalidRefreshResponse(KeyingMaterialMessage),
     UnsupportedCipher(CipherType),
+    // salt and cipher are session constants (KM refresh rotates SEKs only);
+    // a mid-session change can only be a corrupted or hostile message — and
+    // the salt's first 8 bytes (the nonce base) are covered by no integrity
+    // check, so accepting one would poison every subsequent decryption
+    SaltChanged,
+    CipherChanged(CipherType, CipherType),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +59,10 @@ impl StreamEncryptionKeys {
             even_key: Some(EncryptionKey::new_random(key_size, rng)),
             odd_key: Some(EncryptionKey::new_random(key_size, rng)),
         }
+    }
+
+    pub fn salt(&self) -> &Salt {
+        &self.salt
     }
 
     pub fn cipher(&self) -> CipherType {
