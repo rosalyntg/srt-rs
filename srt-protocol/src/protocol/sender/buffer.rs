@@ -195,8 +195,9 @@ impl SendBuffer {
         nak: CompressedLossList,
     ) -> impl Iterator<Item = (Loss, Range<SeqNumber>)> + '_ {
         LossIterator {
-            loss_list: nak.into_iter_decompressed(),
-            first: None,
+            ranges: nak.into_iter_decompressed_ranges(),
+            current: None,
+            pending: None,
             buffer: self,
         }
     }
@@ -412,17 +413,62 @@ pub enum Loss {
     Ignored,
 }
 
-pub struct LossIterator<'a, I: Iterator<Item = SeqNumber>> {
+/// Classifies NAK'd sequence ranges against the live send window.
+///
+/// Classification is per-SEGMENT, not per-sequence: a parse-valid hostile NAK
+/// can encode a loop spanning up to 2^30 − 1 sequence numbers in 8 bytes, and
+/// walking it one sequence at a time is a remotely triggered CPU DoS (~10^9
+/// iterations per 16-byte datagram). Out-of-window spans classify wholesale in
+/// O(1) per segment; only the in-window portion — bounded by the buffer's
+/// actual occupancy — is handled per sequence (the lost list decides
+/// Added/Ignored per packet). The emitted `(Loss, Range)` runs are exactly
+/// those the per-sequence walk produced, so DropRequest coalescing and the
+/// dd79d23 statistics semantics are unchanged.
+pub struct LossIterator<'a, I: Iterator<Item = (SeqNumber, SeqNumber)>> {
     buffer: &'a mut SendBuffer,
-    loss_list: I,
-    first: Option<(Loss, SeqNumber)>,
+    ranges: I,
+    /// Inclusive remainder of the NAK range currently being classified.
+    current: Option<(SeqNumber, SeqNumber)>,
+    /// Coalesced run awaiting either extension or emission.
+    pending: Option<(Loss, Range<SeqNumber>)>,
 }
 
 impl<'a, I> LossIterator<'a, I>
 where
-    I: Iterator<Item = SeqNumber>,
+    I: Iterator<Item = (SeqNumber, SeqNumber)>,
 {
-    fn next_loss(&mut self) -> Option<(Loss, SeqNumber)> {
+    /// How many sequences from `cur` (inclusive, at most `remaining`) share
+    /// `cur`'s classification. The circular comparisons in [`Self::classify`]
+    /// can only change value where the modular distance to a pivot crosses
+    /// 0 or MAX_DIFF (the antipode, where `Ord` tie-breaks on raw values —
+    /// a single-point anomaly, hence the `+ 1` boundaries), so the extent runs
+    /// to the nearest such boundary.
+    fn wholesale_extent(&self, cur: SeqNumber, remaining: u32) -> u32 {
+        let mut extent = remaining;
+        let mut bound = |pivot: SeqNumber| {
+            for boundary in [
+                pivot,
+                pivot + SeqNumber::MAX_DIFF,
+                pivot + SeqNumber::MAX_DIFF + 1,
+            ] {
+                let distance = boundary - cur;
+                if distance > 0 && distance < extent {
+                    extent = distance;
+                }
+            }
+        };
+        bound(self.buffer.next_send);
+        if let Some(front) = self.buffer.front_packet() {
+            bound(front);
+        }
+        extent
+    }
+
+    /// One classified segment starting at `cur`: the `Loss` kind and how many
+    /// sequences it covers. In-window segments are a single sequence (the
+    /// lost list decides Added vs Ignored packet by packet); out-of-window
+    /// segments extend to the nearest classification boundary.
+    fn classify(&mut self, cur: SeqNumber, remaining: u32) -> (Loss, u32) {
         use Loss::*;
         let front = self.buffer.front_packet();
         let next_send = self.buffer.next_send;
@@ -435,48 +481,55 @@ where
         } else {
             Ignored
         };
-        self.loss_list.next().map(|next| match (front, next_send) {
-            (_, next_send) if next >= next_send => (Ignored, next),
-            (Some(front), _) if next < front => (stale, next),
-            (None, _) => (stale, next),
+        match (front, next_send) {
+            (_, next_send) if cur >= next_send => (Ignored, self.wholesale_extent(cur, remaining)),
+            (Some(front), _) if cur < front => (stale, self.wholesale_extent(cur, remaining)),
+            (None, _) => (stale, self.wholesale_extent(cur, remaining)),
             (Some(_), _) => {
                 // a periodic NAK re-reporting a loss already on the list is
                 // not a new loss: only first insertions classify as Added
                 // (pktSndLossTotal counts unique packets)
-                if self.buffer.lost_list.insert(next) {
-                    (Added, next)
+                if self.buffer.lost_list.insert(cur) {
+                    (Added, 1)
                 } else {
-                    (Ignored, next)
+                    (Ignored, 1)
                 }
             }
-        })
+        }
     }
 }
 
 impl<'a, I> Iterator for LossIterator<'a, I>
 where
-    I: Iterator<Item = SeqNumber>,
+    I: Iterator<Item = (SeqNumber, SeqNumber)>,
 {
     type Item = (Loss, Range<SeqNumber>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (first_type, start) = self.first.or_else(|| self.next_loss())?;
-        // exclusive end
-        let mut end = start + 1;
         loop {
-            match self.next_loss() {
-                Some((next_type, next)) if next_type == first_type && next == end => {
-                    end = next + 1;
-                    continue;
+            let (cur, end) = match self.current.take().or_else(|| self.ranges.next()) {
+                Some(range) => range,
+                // input exhausted: flush the last coalesced run
+                None => return self.pending.take(),
+            };
+
+            let remaining = (end - cur) + 1;
+            let (loss, extent) = self.classify(cur, remaining);
+            debug_assert!(extent >= 1 && extent <= remaining);
+            if extent < remaining {
+                self.current = Some((cur + extent, end));
+            }
+
+            let segment = cur..(cur + extent);
+            match &mut self.pending {
+                // contiguous same-kind segments coalesce, exactly as the
+                // per-sequence walk coalesced them (including across the
+                // boundaries of adjacent compressed ranges)
+                Some((kind, run)) if *kind == loss && run.end == segment.start => {
+                    run.end = segment.end;
                 }
-                Some((next_type, next)) => {
-                    self.first = Some((next_type, next));
-                    return Some((first_type, start..end));
-                }
-                None => {
-                    self.first = None;
-                    return Some((first_type, start..end));
-                }
+                None => self.pending = Some((loss, segment)),
+                Some(_) => return self.pending.replace((loss, segment)),
             }
         }
     }
@@ -694,6 +747,216 @@ mod test {
 
     fn nak_retransmit_packet(n: u32) -> SenderAction {
         SenderAction::RetransmitNak(test_data_packet(n, true))
+    }
+
+    fn data_packet_at(seq: SeqNumber) -> DataPacket {
+        DataPacket {
+            seq_number: seq,
+            ..test_data_packet(0, false)
+        }
+    }
+
+    /// Build a buffer with the live window [init, init + sent).
+    fn buffer_with_window(init: SeqNumber, sent: u32) -> SendBuffer {
+        let settings = ConnectionSettings {
+            init_seq_num: init,
+            ..new_settings()
+        };
+        let mut buffer = SendBuffer::new(&settings);
+        for n in 0..sent {
+            let _ = buffer.push_data(data_packet_at(init + n));
+        }
+        let _ = buffer.next_snd_actions(TimeStamp::MIN, sent, false).count();
+        buffer
+    }
+
+    #[test]
+    fn hostile_nak_spans_classify_wholesale() {
+        // One 16-byte parse-valid NAK can carry a loop range spanning up to
+        // 2^30 − 1 sequence numbers. Classification must be per-RANGE-segment,
+        // not per-sequence: walking ~10^9 iterations from a single datagram is
+        // a remotely triggered CPU DoS. The wall-clock bound is a canary with
+        // ~5 orders of magnitude of headroom (segment-wise: microseconds;
+        // per-seq: tens of seconds) — the exact-output asserts below carry the
+        // correctness burden.
+        use Loss::*;
+        let max_diff = SeqNumber::MAX_DIFF; // 2^30
+
+        // window [0, 8), front = Some(0)
+        let mut buffer = buffer_with_window(SeqNumber(0), 8);
+
+        let start = Instant::now();
+
+        // ahead-of-window giant range [8, MAX_DIFF + 7]: the first chunk is
+        // circularly "ahead" of next_send (Ignored); past the antipode of
+        // next_send (8 + MAX_DIFF, tie-break included) it reads as behind the
+        // front (Dropped, since TLPKTDROP is on)
+        let hostile =
+            CompressedLossList::try_from_range(SeqNumber(8)..SeqNumber(max_diff + 8)).unwrap();
+        let results: Vec<_> = buffer.add_to_loss_list(hostile).collect();
+        assert_eq!(
+            results,
+            vec![(Ignored, SeqNumber(8)..SeqNumber(max_diff + 8))],
+            "a giant ahead-of-window range must coalesce to one Ignored run"
+        );
+
+        // behind-the-front giant range [MAX_DIFF + 9, 2^31 - 1]: entirely
+        // "behind" front = 0, must coalesce to a single Dropped run (which is
+        // what drives the single DropRequest upstream)
+        let hostile = CompressedLossList::try_from_range(
+            SeqNumber(max_diff + 9)..SeqNumber(SeqNumber::MAX - 1),
+        )
+        .unwrap();
+        let results: Vec<_> = buffer.add_to_loss_list(hostile).collect();
+        assert_eq!(
+            results,
+            vec![(
+                Dropped,
+                SeqNumber(max_diff + 9)..SeqNumber(SeqNumber::MAX - 1)
+            )],
+            "a giant behind-the-front range must coalesce to one Dropped run"
+        );
+
+        // a giant range straddling the antipode of next_send: Ignored flips to
+        // Dropped exactly after 8 + MAX_DIFF (the tie-break point included)
+        let mut buffer = buffer_with_window(SeqNumber(0), 8);
+        let hostile =
+            CompressedLossList::try_from_range(SeqNumber(max_diff)..SeqNumber(max_diff + 2000))
+                .unwrap();
+        let results: Vec<_> = buffer.add_to_loss_list(hostile).collect();
+        assert_eq!(
+            results,
+            vec![
+                (Ignored, SeqNumber(max_diff)..SeqNumber(max_diff + 9)),
+                (Dropped, SeqNumber(max_diff + 9)..SeqNumber(max_diff + 2000)),
+            ],
+            "classification must flip exactly at the next_send antipode"
+        );
+
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hostile NAK spans took {:?}: the per-sequence walk is back",
+            start.elapsed()
+        );
+        assert!(
+            !buffer.has_packets_to_send(),
+            "no out-of-window sequence may enter the lost list"
+        );
+    }
+
+    #[test]
+    fn nak_straddling_window_matches_per_seq_classification() {
+        // clipping must not change classification for ranges overlapping the
+        // live window; expectations hand-computed from the per-seq rules
+        use Loss::*;
+
+        // window [5, 9): push 0..9, send all, ack through 5
+        let mut buffer = buffer_with_window(SeqNumber(0), 9);
+        buffer
+            .update_largest_acked_seq_number(SeqNumber(5), None, None)
+            .unwrap();
+
+        let nak = CompressedLossList::try_from_range(SeqNumber(2)..SeqNumber(13)).unwrap();
+        let results: Vec<_> = buffer.add_to_loss_list(nak).collect();
+        assert_eq!(
+            results,
+            vec![
+                (Dropped, SeqNumber(2)..SeqNumber(5)),
+                (Added, SeqNumber(5)..SeqNumber(9)),
+                (Ignored, SeqNumber(9)..SeqNumber(13)),
+            ]
+        );
+
+        // re-reporting the same range: the window portion is already on the
+        // lost list, so it degrades to Ignored and coalesces with the tail
+        let nak = CompressedLossList::try_from_range(SeqNumber(2)..SeqNumber(13)).unwrap();
+        let results: Vec<_> = buffer.add_to_loss_list(nak).collect();
+        assert_eq!(
+            results,
+            vec![
+                (Dropped, SeqNumber(2)..SeqNumber(5)),
+                (Ignored, SeqNumber(5)..SeqNumber(13)),
+            ]
+        );
+
+        // singleton NAKs must classify identically to the batched range
+        let mut buffer = buffer_with_window(SeqNumber(0), 9);
+        buffer
+            .update_largest_acked_seq_number(SeqNumber(5), None, None)
+            .unwrap();
+        let mut singleton_results = Vec::new();
+        for s in 2..13 {
+            let nak = CompressedLossList::try_from_range(SeqNumber(s)..SeqNumber(s + 1)).unwrap();
+            singleton_results.extend(buffer.add_to_loss_list(nak));
+        }
+        let flat: Vec<(Loss, SeqNumber)> = singleton_results
+            .iter()
+            .map(|(loss, range)| (*loss, range.start))
+            .collect();
+        let expected: Vec<(Loss, SeqNumber)> = (2..13)
+            .map(|s| {
+                let seq = SeqNumber(s);
+                let loss = if s < 5 {
+                    Dropped
+                } else if s < 9 {
+                    Added
+                } else {
+                    Ignored
+                };
+                (loss, seq)
+            })
+            .collect();
+        assert_eq!(flat, expected);
+    }
+
+    #[test]
+    fn nak_ranges_near_sequence_wrap() {
+        // the live window straddles the 2^31 sequence wrap; segment boundary
+        // math must use circular comparisons and modular distances throughout
+        use Loss::*;
+        let max = SeqNumber::MAX; // 2^31, exclusive bound
+        let max_diff = SeqNumber::MAX_DIFF; // 2^30
+
+        // window [2^31 - 4, 4): wraps through zero
+        let init = SeqNumber(max - 4);
+        let mut buffer = buffer_with_window(init, 8);
+
+        // in-window range crossing the raw wrap point
+        let nak = CompressedLossList::try_from_range(SeqNumber(max - 2)..SeqNumber(2)).unwrap();
+        let results: Vec<_> = buffer.add_to_loss_list(nak).collect();
+        assert_eq!(
+            results,
+            vec![(Added, SeqNumber(max - 2)..SeqNumber(2))],
+            "an in-window range crossing the wrap must be Added whole"
+        );
+
+        // behind the front, near the wrap
+        let nak =
+            CompressedLossList::try_from_range(SeqNumber(max - 10)..SeqNumber(max - 5)).unwrap();
+        let results: Vec<_> = buffer.add_to_loss_list(nak).collect();
+        assert_eq!(
+            results,
+            vec![(Dropped, SeqNumber(max - 10)..SeqNumber(max - 5))]
+        );
+
+        // a giant range straddling the antipode of next_send = 4: Ignored
+        // through the tie-break point 4 + MAX_DIFF, Dropped after it
+        let nak = CompressedLossList::try_from_range(SeqNumber(max_diff + 3)..SeqNumber(max - 10))
+            .unwrap();
+        let start = Instant::now();
+        let results: Vec<_> = buffer.add_to_loss_list(nak).collect();
+        assert_eq!(
+            results,
+            vec![
+                (Ignored, SeqNumber(max_diff + 3)..SeqNumber(max_diff + 5)),
+                (Dropped, SeqNumber(max_diff + 5)..SeqNumber(max - 10)),
+            ]
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wrap-window hostile NAK took {:?}: the per-sequence walk is back",
+            start.elapsed()
+        );
     }
 
     #[test]

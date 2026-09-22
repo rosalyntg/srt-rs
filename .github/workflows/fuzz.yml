@@ -1,0 +1,38 @@
+name: Fuzz smoke
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v2
+    - uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: nightly
+    - uses: Swatinem/rust-cache@v1
+      with:
+        working-directory: srt-protocol/fuzz
+    - name: Install cargo-fuzz
+      run: cargo install cargo-fuzz --locked
+    # 60s per target. -timeout=5 makes any single slow input a hard failure:
+    # that is the regression guard for remotely-triggered CPU DoS inputs
+    # (e.g. a 16-byte NAK that used to cost ~10^9 iterations in the sender).
+    - name: Fuzz parse (round-trip identity)
+      run: cd srt-protocol && cargo +nightly fuzz run parse -- -max_total_time=60 -timeout=5
+    - name: Fuzz nak_handling (decompression invariants)
+      run: cd srt-protocol && cargo +nightly fuzz run nak_handling -- -max_total_time=60 -timeout=5
+    - name: Keep any crash artifacts
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fuzz-artifacts
+        path: srt-protocol/fuzz/artifacts/
