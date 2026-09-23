@@ -282,6 +282,13 @@ impl DuplexConnection {
     }
 
     pub fn check_timers(&mut self, now: Instant) -> Instant {
+        // Ordering invariant: every step that can QUEUE output must run
+        // before any step that can CLOSE the connection. The io layer only
+        // pumps packets while the connection is open, so anything queued
+        // after a close decision in the same pass is silently destroyed
+        // (deviation D15; model-checker findings F1 and F2). The close gates
+        // consult `output.is_empty()`, so queueing first correctly defers
+        // the close by one pump instead.
         if self.timers.check_full_ack(now).is_some() {
             self.receiver().on_full_ack_event(now);
         }
@@ -294,15 +301,12 @@ impl DuplexConnection {
         if let Some(elapsed_periods) = self.timers.check_snd(now) {
             self.sender().on_snd_event(now, elapsed_periods)
         }
+        self.output.ensure_alive(now);
 
-        if self.status.check_receive_close_timeout(
-            now,
-            self.receiver.is_flushed(),
-            self.output.is_empty(),
-            self.settings.local_sockid,
-        ) {
-            self.receiver().on_close_timeout(now);
-        }
+        // close-capable checks last; check_sender_shutdown may still queue a
+        // Shutdown (Shutdown→Drain), but its own close arm and the receive
+        // close below both require an empty output queue, so that Shutdown
+        // reaches the wire before either can close
         if self.status.check_sender_shutdown(
             now,
             self.sender.is_flushed(),
@@ -311,8 +315,14 @@ impl DuplexConnection {
         ) {
             self.output.send_control(now, ControlTypes::Shutdown);
         }
-
-        self.output.ensure_alive(now);
+        if self.status.check_receive_close_timeout(
+            now,
+            self.receiver.is_flushed(),
+            self.output.is_empty(),
+            self.settings.local_sockid,
+        ) {
+            self.receiver().on_close_timeout(now);
+        }
 
         self.next_timer(now)
     }
@@ -602,6 +612,19 @@ mod duplex_connection {
         // if the last packet was not acknowledged wait for drain timeout to actually close
         //  which can include sending keep alive messages too
         now += Duration::from_secs(4);
+        // queueing steps run before close-capable checks (D15/F1/F2 ordering
+        // invariant), so the keepalive due after the 4s idle gap is queued
+        // ahead of the Shutdown in the same pass
+        assert_matches!(
+            connection.handle_input(now, Input::Timer),
+            SendPacket((
+                Control(ControlPacket {
+                    control_type: KeepAlive,
+                    ..
+                }),
+                _
+            ))
+        );
         assert_matches!(
             connection.handle_input(now, Input::Timer),
             SendPacket((
