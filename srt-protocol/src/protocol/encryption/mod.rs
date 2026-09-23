@@ -21,7 +21,7 @@ pub enum DecryptionError {
     DecryptionFailure,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Decryption(Option<(StreamEncryptionKeys, KeySettings)>);
 
 impl Decryption {
@@ -96,10 +96,10 @@ impl Decryption {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Encryption(Option<EncryptionState>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct EncryptionState {
     key_settings: KeySettings,
     key_refresh: KeyMaterialRefreshSettings,

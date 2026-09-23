@@ -21,7 +21,7 @@ use crate::{
     },
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ArrivalSpeed {
     /// https://tools.ietf.org/html/draft-gg-udt-03#page-12
     /// PKT History Window: A circular array that records the arrival time
@@ -101,7 +101,7 @@ impl ArrivalSpeed {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LinkCapacityEstimate {
     /// https://tools.ietf.org/html/draft-gg-udt-03#page-12
     /// Packet Pair Window: A circular array that records the time
@@ -148,7 +148,7 @@ impl LinkCapacityEstimate {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AutomaticRepeatRequestAlgorithm {
     link_capacity_estimate: LinkCapacityEstimate,
     arrival_speed: ArrivalSpeed,

@@ -12,7 +12,7 @@ enum Status {
     Closed,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConnectionStatus {
     connection: Status,
     sender: Status,
@@ -109,6 +109,15 @@ impl ConnectionStatus {
         log_sockid: SocketId,
     ) -> bool {
         use Status::*;
+        // EXPERIMENT (branch-only): the pre-4425fdf gate ignored the output
+        // queue — the D15 bug. The stateright model compiles with this feature
+        // to demonstrate rediscovering it exhaustively; the literal old
+        // condition is `receive_buffer_flushed` alone.
+        #[cfg(feature = "model-d15-regression")]
+        let output_empty = {
+            let _ = output_empty;
+            true
+        };
         match self.receiver {
             // the graceful close must wait for queued control output: the
             // peer-idle timeout queues a Shutdown packet in the same timer

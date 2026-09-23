@@ -5,7 +5,7 @@ use std::{
 
 use crate::packet::{FullAckSeqNumber, SeqNumber, TimeSpan};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct AckHistoryEntry {
     /// the highest packet sequence number received that this ACK packet ACKs + 1
     data_sequence_number: SeqNumber,
@@ -13,7 +13,7 @@ struct AckHistoryEntry {
     departure_time: Instant,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AckHistoryWindow {
     tsbpd_latency: Duration,
     last_ack_dsn: SeqNumber,

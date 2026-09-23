@@ -7,13 +7,13 @@ use crate::options::{
     ByteCount, DataRate, LiveBandwidthMode, PacketCount, PacketPeriod, PacketRate, Percent,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RateEstimate {
     pub mean: u64,
     pub variance: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RateEstimation {
     total: i128,
     last: i128,
@@ -52,14 +52,14 @@ impl RateEstimation {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct InputRateEstimate {
     pub messages: RateEstimate,
     pub packets: RateEstimate,
     pub bytes: RateEstimate,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct InputRateEstimation {
     pub messages: RateEstimation,
     pub packets: RateEstimation,
@@ -82,7 +82,7 @@ impl InputRateEstimation {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SenderCongestionControl {
     next: Option<Instant>,
     estimation: InputRateEstimation,

@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 //   to represent the associated event, the variable itself, or the value
 //   of its period, depending on the context. For example, ACK can mean
 //   either the ACK event or the value of ACK period.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Timer {
     period: Duration,
     last: Instant,

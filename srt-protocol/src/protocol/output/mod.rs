@@ -9,7 +9,7 @@ use crate::{
     protocol::time::{TimeBase, Timer},
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Output {
     remote_sockid: SocketId,
     time_base: TimeBase,
