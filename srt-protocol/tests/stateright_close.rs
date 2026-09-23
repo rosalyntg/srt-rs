@@ -490,14 +490,15 @@ fn unidirectional_close_verifies_no_shutdown_discard_and_liveness() {
     }
 }
 
-/// FINDING F1 (filed, not fixed): under simultaneous bidirectional close, the
-/// receive-close can close the connection and `check_sender_shutdown` then
-/// queues its Shutdown in the SAME `check_timers` pass — a committed Shutdown
-/// is destroyed even with the D15 fix. The model is expected to find this;
-/// this test documents it and will start failing when production fixes it.
+/// Finding F1, FIXED: `check_timers` now runs every queueing step before any
+/// close-capable check, so a simultaneous bidirectional close can no longer
+/// destroy a committed Shutdown. The model exhaustively verifies the fix in
+/// the configuration that used to exhibit it (and is the permanent regression
+/// guard for the close-ordering class, alongside the unit test in
+/// tests/shutdown_flush.rs).
 #[cfg(not(feature = "model-d15-regression"))]
 #[test]
-fn finding_f1_bidirectional_close_still_discards_a_shutdown() {
+fn bidirectional_close_never_discards_a_shutdown() {
     let result = run(
         ClosePhase {
             start: Instant::now(),
@@ -508,20 +509,30 @@ fn finding_f1_bidirectional_close_still_discards_a_shutdown() {
         },
         "FIXED, bidirectional, 1 data packet, 2s",
     );
-    let trace = result.shutdown_discard.expect(
-        "finding F1 no longer reproduces — did production fix the \
-         close-then-queue ordering in check_timers? Update the experiment.",
-    );
-    println!("finding F1 example:\n{trace}");
+    if let Some(t) = &result.shutdown_discard {
+        panic!("F1-class regression — a committed Shutdown was discarded:\n{t}");
+    }
 }
 
-/// FINDING F2 (filed, not fixed): `ensure_alive` can queue a KeepAlive after
-/// the close decision in the same `check_timers` pass; it is discarded. Not
-/// obligation-bearing (P1 excludes it), exhibited via the `sometimes`
-/// property. P1 itself must hold in this configuration.
+/// Finding F2, FIXED by the same ordering invariant as F1: `ensure_alive`
+/// now runs among the queueing steps, before any close-capable check, so no
+/// packet is ever queued after a close decision — structurally, since every
+/// `connection = Closed` transition lives in the close-capable checks that
+/// `check_timers` runs last. The exhaustive obligation here is P1: no
+/// committed Shutdown is ever discarded. A discard of routine chatter (ACK,
+/// KeepAlive) can still legitimately occur on dead-wire paths via the drain
+/// DEADLINE arm, which closes unconditionally so an unreachable peer cannot
+/// hold the connection open forever — the model exhibits exactly that (an
+/// Ack queued at B\'s 2s deadline with every A→B packet dropped), which is
+/// bounded-close working as designed, not an F2 regression.
+///
+/// Heavy exhaustive configuration (~13.7M states; ~80s release, ~4min
+/// debug) — `#[ignore]`d by default and run by the `stateright-heavy` CI
+/// job via `--ignored`.
 #[cfg(not(feature = "model-d15-regression"))]
 #[test]
-fn finding_f2_keepalive_discard_exhibited_with_data() {
+#[ignore = "heavy: ~13.7M states; run by the stateright-heavy CI lane"]
+fn no_shutdown_is_ever_discarded_exhaustive() {
     let result = run(
         ClosePhase {
             start: Instant::now(),
@@ -533,11 +544,6 @@ fn finding_f2_keepalive_discard_exhibited_with_data() {
         "FIXED, unidirectional, 1 data packet, 2s",
     );
     if let Some(t) = &result.shutdown_discard {
-        panic!("unexpected D15-class discovery:\n{t}");
+        panic!("D15/F1-class regression — a committed Shutdown was discarded:\n{t}");
     }
-    let trace = result.any_discard.expect(
-        "finding F2 no longer reproduces — did production gate post-close \
-         emission? Update the experiment.",
-    );
-    println!("finding F2 example:\n{trace}");
 }
