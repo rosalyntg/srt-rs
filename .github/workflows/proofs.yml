@@ -1,0 +1,69 @@
+name: Proofs
+
+# Exhaustive verification lanes, separate from the main test job so each has
+# its own cached toolchain and runs in parallel (~7min Kani, ~4min model
+# checking). Event-driven only — this is a low-delta project, so every change
+# gets full verification and there is nothing for a schedule to re-verify.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # All #[kani::proof] harnesses over the modular-arithmetic kernel
+  # (seq_number, time, loss_compression, NAK window classification).
+  # ~20s of solver for the fast harnesses + ~6min for the DoS-termination
+  # sweep; the toolchain install is skipped entirely on cache hit.
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v2
+    # Kani's solver toolchain lives in ~/.kani and the launcher binaries in
+    # ~/.cargo/bin; keyed by version, so re-runs restore instead of rebuild
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.kani
+          ~/.cargo/bin/kani
+          ~/.cargo/bin/cargo-kani
+        key: kani-0.67.0-${{ runner.os }}
+    # Kani's goto-c codegen cannot reuse the normal cargo build cache (its
+    # own target flavor and flags) — give it a dedicated cache namespace so
+    # it neither clobbers nor misses against the main test job's cache
+    - uses: Swatinem/rust-cache@v1
+      with:
+        sharedKey: kani-proofs
+    # Official installer action: `cargo install kani-verifier` + `cargo kani
+    # setup`, both near-instant no-ops when the cache above hit
+    - uses: model-checking/kani-github-action@v1.1
+      with:
+        kani-version: '0.67.0'
+        working-directory: srt-protocol
+        command: cargo-kani
+
+  # The exhaustive close-phase model (stateright over the REAL
+  # DuplexConnections): the heavy configuration (~13.7M states, minutes) is
+  # #[ignore]d in the default test run and executed here; the fast
+  # configurations (~50ms) run inside the normal test job like any other test.
+  # Plain stable cargo — reuses the standard Rust cache pattern.
+  stateright-heavy:
+    runs-on: ubuntu-latest
+    env:
+      RUST_BACKTRACE: 1
+    steps:
+    - uses: actions/checkout@v2
+    - uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+    - uses: Swatinem/rust-cache@v1
+      with:
+        sharedKey: stateright-heavy
+    - name: Exhaustive close-phase model (heavy configuration)
+      run: cargo test -p srt-protocol --release --test stateright_close -- --ignored --nocapture
+    - name: D15 regression rediscovery (pre-fix gate must be refuted)
+      run: cargo test -p srt-protocol --release --test stateright_close --features model-d15-regression -- --nocapture
