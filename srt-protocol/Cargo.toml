@@ -46,6 +46,7 @@ assert_matches = "1.0.0"
 proptest = "1.0.0"
 rand_distr = "0.4.3"
 pretty_assertions = "1.3.0"
+stateright = "0.31.0"
 
 [dev-dependencies.pretty_env_logger]
 default-features = false
@@ -54,3 +55,6 @@ version = "0.5.0"
 [features]
 default = []
 log_disable = ["log/max_level_off"]
+# EXPERIMENT (branch-only): reintroduces the pre-4425fdf D15 close gate so the
+# stateright model can demonstrate rediscovering the bug as a counterexample
+model-d15-regression = []

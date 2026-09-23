@@ -25,7 +25,7 @@ use buffer::{AckAction, Loss, SendBuffer, SenderAction};
 use congestion_control::SenderCongestionControl;
 use encapsulate::Encapsulation;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Sender {
     time_base: TimeBase,
     encapsulation: Encapsulation,

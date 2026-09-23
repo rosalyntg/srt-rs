@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::{connection::ConnectionSettings, options::PacketSize, packet::*};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Encapsulation {
     remote_socket_id: SocketId,
     max_packet_size: PacketSize,

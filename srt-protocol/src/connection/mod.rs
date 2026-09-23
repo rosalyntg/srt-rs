@@ -87,7 +87,7 @@ pub struct ConnectionSettings {
     pub statistics_interval: Duration,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DuplexConnection {
     settings: ConnectionSettings,
     timers: Timers,
@@ -164,6 +164,21 @@ impl DuplexConnection {
 
         self.debug(now, "action", &action);
         action
+    }
+
+    /// EXPERIMENT (branch-only): a deterministic digest of every
+    /// behavior-relevant field, used by the stateright model to deduplicate
+    /// explored states. Statistics are excluded deliberately — they are pure
+    /// counters, never read back by protocol logic, and including them would
+    /// make semantically identical states (different event orderings with the
+    /// same outcome) hash differently. Settings and handshake are constants
+    /// for a given connection and are omitted for the same reason.
+    #[doc(hidden)]
+    pub fn model_fingerprint(&self) -> String {
+        format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}",
+            self.timers, self.output, self.sender, self.receiver, self.status
+        )
     }
 
     pub fn is_open(&self) -> bool {

@@ -15,7 +15,7 @@ use super::{
     DataPacketAction, DataPacketError,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LostPacket {
     data_sequence_number: SeqNumber,
     feedback_time: Instant,
@@ -32,7 +32,7 @@ impl LostPacket {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum BufferPacket {
     Lost(LostPacket),
     Received(DataPacket),
@@ -170,7 +170,7 @@ pub struct MessageError {
     pub never_received: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReceiveBuffer {
     tsbpd_latency: Duration,
     /// Adds an extra delay to the TSBPD threshold for dropping too late packets

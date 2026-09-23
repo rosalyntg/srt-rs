@@ -16,7 +16,7 @@ use std::{
 //   will be additional necessary data processing time if a UDP packet is
 //   received) to check if any of the ACK, NAK, or EXP event should be
 //   triggered. The timeout value of UDP receiving should be at least SYN.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Timers {
     snd: Timer,
 

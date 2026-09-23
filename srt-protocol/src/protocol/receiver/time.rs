@@ -7,7 +7,7 @@ use crate::{
     protocol::time::TimeBase,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SynchronizedRemoteClock {
     drift_deviation_tolerance: TimeSpan,
     time_base: TimeBase,
@@ -26,7 +26,7 @@ pub struct SynchronizedRemoteClock {
 /// be off after a slow, lossy handshake — but a corrupted minority cannot
 /// agree). After the anchor, only the long-run windowed, deviation-gated
 /// drift tracking adjusts the clock.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum SyncState {
     /// Drifts relative to the pristine base, awaiting a credible anchor.
     Collecting(Vec<i64>),

@@ -59,7 +59,7 @@ pub enum DataPacketAction {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Receiver {
     pub arq: AutomaticRepeatRequestAlgorithm,
     pub decryption: Decryption,

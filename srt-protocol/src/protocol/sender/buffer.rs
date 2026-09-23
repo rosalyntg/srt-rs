@@ -15,7 +15,7 @@ use crate::{
     protocol::time::{Rtt, Timers},
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SendBuffer {
     latency_window: Duration,
     /// The negotiated TLPKTDROP flag (local AND peer). With it off, the
@@ -37,7 +37,7 @@ pub struct SendBuffer {
     rto_queue: KeyedPriorityQueue<SeqNumber, Reverse<(TimeStamp, SeqNumber)>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SendBufferEntry {
     packet: DataPacket,
     // this is transmit count, including the one that may be lost
