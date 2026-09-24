@@ -10,11 +10,22 @@ use super::{
 use ConnectionResult::*;
 use ListenState::*;
 
-#[derive(Debug)]
+// Clone lets the stateright model checker snapshot states; Debug doubles as
+// the model's state fingerprint (within-run stable).
+#[derive(Debug, Clone)]
 pub struct Listen {
     init_settings: ConnInitSettings,
     state: ListenState,
     enable_access_control: bool,
+    /// The last rejection sent, keyed by the SYN cookie of the conclusion it
+    /// rejected. A rejection is sent exactly once per conclusion and the
+    /// listener then resets to `InductionWait`; if that single packet is lost
+    /// the rejected caller keeps retransmitting its conclusion and, without
+    /// this, would be answered with silence until its own connect timeout
+    /// (finding F-H1 of the stateright handshake model — libsrt re-rejects
+    /// every conclusion). Retransmitted conclusions matching the cookie are
+    /// answered with the stored rejection.
+    last_rejection: Option<(i32, Packet)>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +55,7 @@ impl Listen {
             state: InductionWait,
             init_settings,
             enable_access_control,
+            last_rejection: None,
         }
     }
 
@@ -132,6 +144,16 @@ impl Listen {
         shake: HandshakeControlInfo,
         now: Instant,
     ) -> ConnectionResult {
+        // F-H1: a retransmitted conclusion for a handshake this listener
+        // already rejected gets the stored rejection again, not silence
+        if let (ShakeType::Conclusion, Some((cookie, rejection))) =
+            (shake.shake_type, &self.last_rejection)
+        {
+            if shake.syn_cookie == *cookie {
+                return SendPacket((rejection.clone(), from));
+            }
+        }
+
         match shake.shake_type {
             ShakeType::Induction => {
                 // https://tools.ietf.org/html/draft-gg-udt-03#page-9
@@ -305,22 +327,19 @@ impl Listen {
         r: ConnectionReject,
     ) -> ConnectionResult {
         self.state = InductionWait;
-        Reject(
-            Some((
-                ControlPacket {
-                    timestamp,
-                    dest_sockid: response_to.socket_id,
-                    control_type: ControlTypes::Handshake(HandshakeControlInfo {
-                        shake_type: ShakeType::Rejection(r.reason()),
-                        socket_id: self.init_settings.local_sockid,
-                        ..response_to.clone()
-                    }),
-                }
-                .into(),
-                from,
-            )),
-            r,
-        )
+        let packet: Packet = ControlPacket {
+            timestamp,
+            dest_sockid: response_to.socket_id,
+            control_type: ControlTypes::Handshake(HandshakeControlInfo {
+                shake_type: ShakeType::Rejection(r.reason()),
+                socket_id: self.init_settings.local_sockid,
+                ..response_to.clone()
+            }),
+        }
+        .into();
+        // remember it so retransmitted conclusions are re-rejected (F-H1)
+        self.last_rejection = Some((response_to.syn_cookie, packet.clone()));
+        Reject(Some((packet, from)), r)
     }
 }
 
@@ -579,6 +598,60 @@ mod test {
                 ConnectionReject::Rejecting(RejectReason::Server(ServerRejectReason::Overload)),
             )
         );
+    }
+
+    #[test]
+    fn rejection_is_resent_for_retransmitted_conclusions() {
+        // Finding F-H1 (stateright handshake model): the listener used to send
+        // its rejection exactly once and reset to InductionWait; if that one
+        // packet was lost, the caller's conclusion retransmissions were
+        // answered with silence and the caller stalled until its own timeout.
+        // libsrt re-rejects each conclusion. The stored rejection must be
+        // re-sent for a retransmitted conclusion bearing the same cookie.
+        let mut l = Listen::new(test_settings(), true);
+
+        let resp = l.handle_packet(
+            Instant::now(),
+            Ok((build_hs_pack(test_induction()), conn_addr())),
+        );
+        assert_matches!(resp, SendPacket(_));
+
+        let conclusion = test_conclusion();
+        let resp = l.handle_packet(
+            Instant::now(),
+            Ok((build_hs_pack(conclusion.clone()), conn_addr())),
+        );
+        assert_matches!(resp, RequestAccess(_));
+
+        let resp = l.handle_access_control_response(
+            Instant::now(),
+            AccessControlResponse::Rejected(RejectReason::Server(ServerRejectReason::Overload)),
+        );
+        let Reject(Some((rejection_packet, _)), _) = resp else {
+            panic!("expected a Reject carrying the rejection packet");
+        };
+
+        // the caller never saw the rejection and retransmits its conclusion:
+        // the listener must answer with the same rejection, not silence
+        let resp = l.handle_packet(
+            Instant::now(),
+            Ok((build_hs_pack(conclusion.clone()), conn_addr())),
+        );
+        assert_matches!(
+            resp,
+            SendPacket((packet, _)) if packet == rejection_packet
+        );
+
+        // and again — retransmission is idempotent
+        let resp = l.handle_packet(Instant::now(), Ok((build_hs_pack(conclusion), conn_addr())));
+        assert_matches!(resp, SendPacket(_));
+
+        // a fresh induction still starts a new handshake normally
+        let resp = l.handle_packet(
+            Instant::now(),
+            Ok((build_hs_pack(test_induction()), conn_addr())),
+        );
+        assert_matches!(resp, SendPacket(_));
     }
 
     #[test]
