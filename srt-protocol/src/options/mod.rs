@@ -36,6 +36,15 @@ pub use units::*;
 pub use uri::url_parse;
 pub use validation::*;
 
+use std::time::Duration;
+
+/// Upper bound for any configured TSBPD latency. A latency becomes a
+/// [`TimeSpan`](crate::packet::TimeSpan) (i32 microseconds, ~35.8 min max)
+/// internally; capping well below that at the options layer turns an
+/// otherwise-degenerate conversion into a clear configuration error rather
+/// than a silently saturated span.
+pub const MAX_LATENCY: Duration = Duration::from_secs(2000);
+
 // see https://github.com/Haivision/srt/blob/master/docs/API/API-socket-options.md
 
 // SRTO_PACKETFILTER - FEC not supported... yet

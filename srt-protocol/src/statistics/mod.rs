@@ -65,6 +65,15 @@ pub struct SocketStatistics {
     /// original or, in case of loss, retransmitted or recovered by the packet filter. Whichever
     /// packet comes first is taken into account.
     ///
+    /// Deviation D22 (srt-rs vs libsrt): libsrt's `pktRecvUniqueTotal` counts a
+    /// *first-arriving* packet as unique even when that first copy was itself a
+    /// retransmission. srt-rs instead counts any retransmitted copy in
+    /// [rx_retransmit_data](#rx_retransmit_data), so a packet whose first arrival
+    /// was a retransmission lands there rather than here. The two gauges still
+    /// partition received first-copies, so `rx_unique_data + rx_retransmit_data`
+    /// (the quantity the conservation oracle checks) is unaffected; only the
+    /// split between the two differs from libsrt.
+    ///
     /// This statistic doesn't count
     ///
     /// - duplicate packets (retransmitted or sent several times by defective hardware/software),

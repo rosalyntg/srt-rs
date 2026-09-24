@@ -187,6 +187,7 @@ pub fn gen_access_control_response(
             too_late_packet_drop: settings.too_late_packet_drop
                 && hs.flags.contains(SrtShakeFlags::TLPKTDROP),
             nak_report: settings.nak_report,
+            snd_drop_delay: settings.snd_drop_delay,
             peer_flags: hs.flags,
         },
     )
@@ -319,6 +320,7 @@ impl StartedInitiator {
             too_late_packet_drop: self.settings.too_late_packet_drop
                 && hs.flags.contains(SrtShakeFlags::TLPKTDROP),
             nak_report: self.settings.nak_report,
+            snd_drop_delay: self.settings.snd_drop_delay,
             peer_flags: hs.flags,
         })
     }

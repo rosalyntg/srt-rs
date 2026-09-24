@@ -21,6 +21,8 @@ pub struct ConnInitSettings {
     pub statistics_interval: Duration,
     pub too_late_packet_drop: bool,
     pub nak_report: bool,
+    /// SRTO_SNDDROPDELAY: tunes (or disables) the sender's too-late drop window
+    pub snd_drop_delay: options::SenderDropDelay,
     /// Receive buffer size in packets
     pub recv_buffer_size: options::PacketCount,
     /// Size of the send buffer, in packets
@@ -131,7 +133,20 @@ impl From<options::SocketOptions> for ConnInitSettings {
             },
             send_latency: options.sender.peer_latency,
             recv_latency: options.receiver.latency,
-            peer_idle_timeout: options.session.peer_idle_timeout,
+            peer_idle_timeout: {
+                let timeout = options.session.peer_idle_timeout;
+                // the idle close is also gated on >16 EXP expirations, so a
+                // timeout below this floor cannot detect a silent peer sooner;
+                // warn rather than silently ignore the operator's intent
+                let floor = crate::protocol::time::Timers::MIN_PEER_IDLE_CLOSE;
+                if timeout < floor {
+                    log::warn!(
+                        "SRTO_PEERIDLETIMEO ({timeout:?}) is below the EXP-count floor ({floor:?}); \
+                         a silent peer will not be detected before the floor regardless"
+                    );
+                }
+                timeout
+            },
             bandwidth: options.sender.bandwidth,
             statistics_interval: options.session.statistics_interval,
             recv_buffer_size: options.receiver.buffer_size
@@ -142,6 +157,7 @@ impl From<options::SocketOptions> for ConnInitSettings {
             max_flow_size: options.sender.flow_control_window_size,
             too_late_packet_drop: options.receiver.too_late_packet_drop,
             nak_report: options.receiver.nak_report,
+            snd_drop_delay: options.sender.drop_delay,
             rng,
         }
     }

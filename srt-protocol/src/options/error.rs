@@ -9,6 +9,8 @@ use crate::options::*;
 pub enum OptionsError {
     #[error("KM Refresh Period ({0}) must be non-zero and greater than 1/2 the KM Pre Announce Period ({1}).")]
     KeyMaterialRefresh(PacketCount, PacketCount),
+    #[error("Latency {0:?} out of range: must not exceed {1:?} (a TSBPD latency is held as i32 microseconds).")]
+    LatencyOutOfRange(Duration, Duration),
     #[error("Invalid password length: {0}. The password must be minimum 10 and maximum 79 characters long.")]
     PassphraseLength(usize),
     #[error("Invalid encryption key size: {0}. Valid sizes are 16, 24, or 32 bytes.")]

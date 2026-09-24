@@ -302,7 +302,7 @@ mod tests {
             let port = 4444;
             let (_binding, mut incoming) = SrtListener::builder()
                 .with(Sender {
-                    drop_delay: Duration::from_secs(20),
+                    drop_delay: SenderDropDelay::Extra(Duration::from_secs(20)),
                     peer_latency: Duration::from_secs(1),
                     buffer_size: ByteCount(8192 * 100),
                     ..Default::default()

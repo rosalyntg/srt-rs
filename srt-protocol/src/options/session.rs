@@ -10,6 +10,13 @@ pub struct Session {
     /// timeout.
     ///
     ///  The default value is 5000ms
+    ///
+    /// Note: the close is gated on BOTH this timeout AND more than 16 EXP
+    /// expirations elapsing (matching libsrt's `checkExpTimer`), so there is an
+    /// effective floor of ~4.8s
+    /// ([`Timers::MIN_PEER_IDLE_CLOSE`](crate::protocol::time::Timers::MIN_PEER_IDLE_CLOSE)).
+    /// A value below the floor will not detect a silent peer any sooner; the
+    /// connection builder logs a warning in that case.
     pub peer_idle_timeout: Duration,
 
     /// SRTO_MSS

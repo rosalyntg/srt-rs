@@ -47,6 +47,18 @@ impl Timers {
     pub const SYN: Duration = Duration::from_millis(10);
     const EXP_MAX: u32 = 16;
 
+    /// Floor on the EXP period (see [`Self::calculate_periods`]).
+    const MIN_EXP_PERIOD: Duration = Duration::from_millis(300);
+
+    /// A peer-idle close is gated on BOTH the configured timeout AND more than
+    /// [`Self::EXP_MAX`] EXP expirations elapsing with no response (matching
+    /// libsrt `core.cpp` `checkExpTimer`: `m_iEXPCount > COMM_RESPONSE_MAX_EXP
+    /// && elapsed > PeerIdleTimeout`). The EXP-count gate imposes a hard floor
+    /// of roughly `EXP_MAX * MIN_EXP_PERIOD` ≈ 4.8s: a configured timeout below
+    /// this does not make a silent peer be detected any sooner. Exposed so the
+    /// options layer can warn when a configured value sits under the floor.
+    pub const MIN_PEER_IDLE_CLOSE: Duration = Duration::from_millis(Self::EXP_MAX as u64 * 300);
+
     pub fn new(now: Instant, statistics_interval: Duration, peer_idle_timeout: Duration) -> Self {
         let (ack, nak, exp) = Self::calculate_periods(1, &Rtt::default());
         Self {
@@ -143,7 +155,7 @@ impl Timers {
         // 0.5s minimum, according to page 9
         // but 0.3s in reference implementation
         let exp_rtt_period = 4 * rtt.mean_as_duration() + rtt.variance_as_duration() + Self::SYN;
-        let exp_period = max(exp_count * exp_rtt_period, exp_count * ms(300));
+        let exp_period = max(exp_count * exp_rtt_period, exp_count * Self::MIN_EXP_PERIOD);
 
         // full ack period is always 10 ms
         (ms(10), nak_period, exp_period)
@@ -333,5 +345,35 @@ mod tests {
         assert!(timers
             .check_peer_idle_timeout(last_input + 17 * exp_lower_bound)
             .is_some());
+    }
+
+    #[test]
+    fn small_peer_idle_timeout_still_honors_exp_floor() {
+        // O3 (stateright close-model finding), pinned as intentional: the
+        // peer-idle close is gated on >EXP_MAX expirations as well as the
+        // configured timeout (matching libsrt). A timeout well below the EXP
+        // floor does NOT close sooner — the EXP-count gate dominates. This was
+        // silent before; it is now documented (Timers::MIN_PEER_IDLE_CLOSE)
+        // and warned at the options layer.
+        let start = Instant::now();
+        let exp_floor = Timers::MIN_EXP_PERIOD;
+        // a 500ms idle timeout, far below the ~4.8s EXP floor
+        let mut timers = Timers::new(start, Duration::MAX, Duration::from_millis(500));
+        timers.reset_exp(start);
+
+        // 500ms elapses almost immediately, yet no close until >16 EXP fires
+        for exp_count in 1..=16 {
+            assert!(
+                timers
+                    .check_peer_idle_timeout(start + exp_count * exp_floor)
+                    .is_none(),
+                "closed early at exp_count={exp_count} despite the EXP floor"
+            );
+        }
+        assert!(timers
+            .check_peer_idle_timeout(start + 17 * exp_floor)
+            .is_some());
+
+        assert_eq!(Timers::MIN_PEER_IDLE_CLOSE, Duration::from_millis(4800));
     }
 }
