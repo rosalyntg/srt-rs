@@ -19,6 +19,9 @@ use super::{
     ConnectError, ConnectionReject, ConnectionResult,
 };
 
+// Debug doubles as the stateright model's state fingerprint (within-run
+// stable); Clone lets the model checker snapshot states. Both mechanical.
+#[derive(Debug, Clone)]
 pub struct Rendezvous {
     init_settings: ConnInitSettings,
     local_addr: SocketAddr,

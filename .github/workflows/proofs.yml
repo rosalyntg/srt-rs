@@ -67,3 +67,10 @@ jobs:
       run: cargo test -p srt-protocol --release --test stateright_close -- --ignored --nocapture
     - name: D15 regression rediscovery (pre-fix gate must be refuted)
       run: cargo test -p srt-protocol --release --test stateright_close --features model-d15-regression -- --nocapture
+    # The handshake models (caller/listener + rendezvous over the REAL
+    # pending-connection state machines): heavy lanes are the F-H1 regression
+    # guard, liveness-under-loss for the KDF-heavy and large-space
+    # configurations, and the unlimited-loss safety sweeps. The fast
+    # configurations (~6s total) run inside the normal test job.
+    - name: Exhaustive handshake models (heavy configurations)
+      run: cargo test -p srt-protocol --release --test stateright_handshake -- --ignored --nocapture
