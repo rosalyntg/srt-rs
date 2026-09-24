@@ -19,7 +19,7 @@ use super::{
 };
 
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 enum ConnectState {
     Configured,
     /// keep induction packet around for retransmit
@@ -40,6 +40,9 @@ impl ConnectState {
     }
 }
 
+// Debug doubles as the stateright model's state fingerprint (within-run
+// stable); Clone lets the model checker snapshot states. Both mechanical.
+#[derive(Debug, Clone)]
 pub struct Connect {
     remote: SocketAddr,
     local_addr: IpAddr,
