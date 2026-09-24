@@ -351,6 +351,7 @@ fn init_settings(side: Side, crypto: CryptoCfg, start: Instant) -> ConnInitSetti
         max_packet_size: PacketSize(1500),
         max_flow_size: PacketCount(8192),
         peer_idle_timeout: Duration::from_secs(5),
+        snd_drop_delay: Default::default(),
         too_late_packet_drop: true,
         nak_report: true,
     }

@@ -315,6 +315,7 @@ mod test {
                 peer_idle_timeout: Duration::from_secs(5),
                 too_late_packet_drop: true,
                 nak_report: true,
+                snd_drop_delay: Default::default(),
             },
             sid,
             random(),

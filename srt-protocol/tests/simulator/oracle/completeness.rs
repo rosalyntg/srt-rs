@@ -87,9 +87,15 @@ pub(super) fn every_send_accounted_once(
 /// The sender may abandon a packet only once it is too old to arrive in time:
 /// recommended threshold 1.25× latency with a 1-second floor (draft §4.6); libsrt's
 /// formula is `max(PEERLATENCY + SNDDROPDELAY, 1000) + 2×ACKinterval` ms
-/// (srtcore/core.cpp:7012). srt-rs uses `max(1.25 × send_latency, 1s)`, gated
-/// on the negotiated TLPKTDROP flag (src/protocol/sender/buffer.rs — D2 fixed
-/// with D1; deviation D3 remains: SRTO_SNDDROPDELAY is parsed but ignored).
+/// (srtcore/core.cpp:7012). srt-rs uses `max(1.25 × send_latency, 1s) + SNDDROPDELAY`,
+/// gated on the negotiated TLPKTDROP flag (src/protocol/sender/buffer.rs — D1,
+/// D2, and D3 all fixed: SRTO_SNDDROPDELAY now extends the window via
+/// `SenderDropDelay::Extra`, or disables sender drops entirely via `Never`/-1).
+/// srt-rs intentionally keeps its 1.25× base rather than libsrt's additive-latency
+/// base — the window is a local sender policy, not wire-negotiated. The check
+/// below uses the 1.25× base window: every DST workload runs the default
+/// SNDDROPDELAY of 0, so the extra term is zero here; a config with a nonzero
+/// extra would need `EnvelopeParams` to carry it.
 ///
 /// The wire-visible artifact is the DropRequest: its emission time must be at least
 /// the drop window after the send time of every packet it covers. Enforced SOFT in

@@ -155,7 +155,11 @@ impl fmt::Debug for TimeSpan {
 
 impl From<Duration> for TimeSpan {
     fn from(duration: Duration) -> TimeSpan {
-        TimeSpan::from_micros(duration.as_micros().try_into().unwrap())
+        // a TimeSpan holds i32 microseconds, so it tops out at ~35.8 minutes;
+        // saturate rather than panic (the options layer rejects user-supplied
+        // latencies beyond this range — see Receiver/Sender validation — so a
+        // span this large is already degenerate when it reaches here).
+        TimeSpan::from_micros(duration.as_micros().try_into().unwrap_or(i32::MAX))
     }
 }
 
@@ -295,6 +299,19 @@ mod timestamp {
 
         // negative spans mirror
         assert_eq!(base - (-span), base + span);
+    }
+
+    #[test]
+    fn from_duration_saturates_past_i32_max() {
+        // > 35.8 min would overflow i32 microseconds; From must saturate to
+        // MAX, not panic (the options layer is the real gate; this is the
+        // internal safety net).
+        assert_eq!(TimeSpan::from(Duration::from_secs(60 * 60)), TimeSpan::MAX);
+        // in-range conversions are exact
+        assert_eq!(
+            TimeSpan::from(Duration::from_millis(250)),
+            TimeSpan::from_millis(250)
+        );
     }
 
     #[test]

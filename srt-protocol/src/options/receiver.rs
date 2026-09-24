@@ -105,7 +105,9 @@ impl Validation for Receiver {
 
     fn is_valid(&self) -> Result<(), Self::Error> {
         use OptionsError::*;
-        if self.buffer_size < ByteCount(46592) {
+        if self.latency > MAX_LATENCY {
+            Err(LatencyOutOfRange(self.latency, MAX_LATENCY))
+        } else if self.buffer_size < ByteCount(46592) {
             Err(ReceiveBufferMin(self.buffer_size))
         } else {
             Ok(())
@@ -129,6 +131,20 @@ mod tests {
         assert_eq!(
             result.try_validate(),
             Err(ReceiveBufferMin(ByteCount(46591)))
+        );
+    }
+
+    #[test]
+    fn rejects_absurd_latency() {
+        // a latency past ~35.8 min would saturate the i32-microsecond TimeSpan;
+        // the options layer must reject it rather than silently clamp
+        let result = Receiver {
+            latency: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        assert_eq!(
+            result.try_validate(),
+            Err(LatencyOutOfRange(Duration::from_secs(3600), MAX_LATENCY))
         );
     }
 }

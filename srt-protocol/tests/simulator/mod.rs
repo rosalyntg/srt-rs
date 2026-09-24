@@ -248,6 +248,7 @@ impl RandomLossSimulation {
             peer_idle_timeout: Duration::from_secs(5),
             too_late_packet_drop: true,
             nak_report: true,
+            snd_drop_delay: SenderDropDelay::default(),
             peer_flags: SrtShakeFlags::SUPPORTED,
         }
     }

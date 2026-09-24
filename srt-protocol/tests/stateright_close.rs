@@ -192,6 +192,7 @@ fn settings(local: u32, remote: u32, start: Instant) -> ConnectionSettings {
         peer_idle_timeout: PEER_IDLE,
         too_late_packet_drop: true,
         nak_report: true,
+        snd_drop_delay: SenderDropDelay::default(),
         peer_flags: SrtShakeFlags::SUPPORTED,
     }
 }

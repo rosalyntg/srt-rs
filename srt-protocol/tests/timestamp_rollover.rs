@@ -10,7 +10,7 @@ use log::trace;
 
 use srt_protocol::{
     connection::{Connection, ConnectionSettings, DuplexConnection, Input},
-    options::{PacketCount, PacketSize},
+    options::{PacketCount, PacketSize, SenderDropDelay},
     packet::*,
     protocol::handshake::Handshake,
 };
@@ -49,6 +49,7 @@ fn timestamp_rollover() {
         peer_idle_timeout: Duration::from_secs(5),
         too_late_packet_drop: true,
         nak_report: true,
+        snd_drop_delay: SenderDropDelay::default(),
         peer_flags: SrtShakeFlags::SUPPORTED,
     };
 
@@ -73,6 +74,7 @@ fn timestamp_rollover() {
         peer_idle_timeout: Duration::from_secs(5),
         too_late_packet_drop: true,
         nak_report: true,
+        snd_drop_delay: SenderDropDelay::default(),
         peer_flags: SrtShakeFlags::SUPPORTED,
     };
 

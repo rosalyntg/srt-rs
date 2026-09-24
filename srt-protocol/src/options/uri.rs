@@ -333,7 +333,7 @@ impl SrtUri {
                 }
                 "snddropdelay" => {
                     let value = Self::parse_int_param("snddropdelay", value)?;
-                    socket.sender.drop_delay = Duration::from_millis(value);
+                    socket.sender.drop_delay = SenderDropDelay::Extra(Duration::from_millis(value));
                 }
                 "streamid" => {
                     stream_id = Some(value);
@@ -503,7 +503,7 @@ mod tests {
         socket.session.peer_idle_timeout = Duration::from_millis(4242);
         socket.receiver.buffer_size = ByteCount(22_000_000);
         socket.sender.buffer_size = ByteCount(23_000_000);
-        socket.sender.drop_delay = Duration::from_millis(84);
+        socket.sender.drop_delay = SenderDropDelay::Extra(Duration::from_millis(84));
         socket.receiver.drift_tracer = false;
         socket.encryption.key_negotiation = KeyNegotiation::AllowAsymmetric;
         socket.receiver.nak_report = false;

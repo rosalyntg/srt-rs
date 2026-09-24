@@ -17,7 +17,10 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct SendBuffer {
-    latency_window: Duration,
+    /// The too-late drop window, or `None` when SRTO_SNDDROPDELAY is `-1`
+    /// (`SenderDropDelay::Never`): the sender never abandons a packet for being
+    /// late and retransmits it until acknowledged (deviation D3, sender half).
+    latency_window: Option<Duration>,
     /// The negotiated TLPKTDROP flag (local AND peer). With it off, the
     /// sender must keep retransmitting past the drop window instead of
     /// abandoning packets with a DropRequest (deviation D1, sender half).
@@ -58,10 +61,23 @@ impl SendBuffer {
             lost_list: BTreeSet::new(),
             flow_window_size: settings.max_flow_size.0 as usize,
             max_buffer_size: settings.send_buffer_size.0 as usize,
-            latency_window: max(
-                settings.send_tsbpd_latency + settings.send_tsbpd_latency / 4, // 125% of TSBPD
-                Duration::from_secs(1),
-            ),
+            // base window: 125% of TSBPD, floored at 1s. SRTO_SNDDROPDELAY
+            // tunes this: `Extra(d)` adds `d` (default 0 → base unchanged);
+            // `Never` disables sender drops entirely (None). We keep srt-rs's
+            // 1.25x base rather than libsrt's `max(latency + delay, 1s)` form
+            // (core.cpp:7012) — the window is a local sender policy, not wire-
+            // negotiated, and the additive form keeps the default byte-identical.
+            latency_window: {
+                use crate::options::SenderDropDelay::*;
+                let base = max(
+                    settings.send_tsbpd_latency + settings.send_tsbpd_latency / 4,
+                    Duration::from_secs(1),
+                );
+                match settings.snd_drop_delay {
+                    Never => None,
+                    Extra(extra) => Some(base + extra),
+                }
+            },
             too_late_packet_drop: settings.too_late_packet_drop,
             rtt: Rtt::default(),
             rto_queue: Default::default(),
@@ -295,7 +311,8 @@ impl SendBuffer {
         if !self.too_late_packet_drop {
             return None;
         }
-        let latency_window = self.latency_window;
+        // SRTO_SNDDROPDELAY = -1: never drop on the sender regardless of TLPKTDROP
+        let latency_window = self.latency_window?;
         let front = &self
             .buffer
             .front()
@@ -719,7 +736,7 @@ mod test {
     use assert_matches::assert_matches;
     use bytes::Bytes;
 
-    use crate::options::{PacketCount, PacketSize};
+    use crate::options::{PacketCount, PacketSize, SenderDropDelay};
 
     const MILLIS: Duration = Duration::from_millis(1);
     const TSBPD: Duration = Duration::from_secs(2);
@@ -745,6 +762,7 @@ mod test {
             peer_idle_timeout: Duration::from_secs(5),
             too_late_packet_drop: true,
             nak_report: true,
+            snd_drop_delay: SenderDropDelay::default(),
             peer_flags: SrtShakeFlags::SUPPORTED,
         }
     }
@@ -1405,6 +1423,69 @@ mod test {
         );
         assert!(!buffer.has_packets_to_send());
         assert!(buffer.lost_list.is_empty());
+    }
+
+    fn settings_with_drop_delay(drop_delay: SenderDropDelay) -> ConnectionSettings {
+        ConnectionSettings {
+            snd_drop_delay: drop_delay,
+            ..new_settings()
+        }
+    }
+
+    #[test]
+    fn snd_drop_delay_extra_extends_the_window() {
+        // D3: SRTO_SNDDROPDELAY=Extra(d) adds d to the base drop window. The
+        // base is 1.25*TSBPD (= 2.5s at TSBPD=2s); with +500ms the window is
+        // 3.0s, so a packet too-late under the default window is NOT dropped
+        // until the extended window elapses.
+        use SenderAction::*;
+        let start = TimeStamp::MIN;
+        let mut buffer = SendBuffer::new(&settings_with_drop_delay(SenderDropDelay::Extra(
+            Duration::from_millis(500),
+        )));
+        for n in 0..=4 {
+            let _ = buffer.push_data(test_data_packet(n, false));
+        }
+
+        // past the DEFAULT window (2.5s) but within the extended one (3.0s):
+        // nothing is dropped, the packet is simply sent in order
+        let ts_now = start + TSBPD + TSBPD / 4 + 2 * MILLIS;
+        let actions = buffer
+            .next_snd_actions(ts_now, 1, false)
+            .collect::<Vec<_>>();
+        assert_eq!(actions, vec![send_data_packet(0)]);
+
+        // once past base + 500ms, the too-late drop fires as usual
+        let ts_now = start + TSBPD + TSBPD / 4 + Duration::from_millis(500) + 2 * MILLIS;
+        let actions = buffer
+            .next_snd_actions(ts_now, 1, false)
+            .collect::<Vec<_>>();
+        assert_matches!(actions.first(), Some(Drop(_)));
+    }
+
+    #[test]
+    fn snd_drop_delay_never_disables_sender_drops() {
+        // D3: SRTO_SNDDROPDELAY=-1 (Never) means the sender never abandons a
+        // packet for being late, even with TLPKTDROP negotiated on — it stays
+        // buffered for retransmission.
+        use SenderAction::*;
+        let start = TimeStamp::MIN;
+        let mut buffer = SendBuffer::new(&settings_with_drop_delay(SenderDropDelay::Never));
+        for n in 0..=4 {
+            let _ = buffer.push_data(test_data_packet(n, false));
+        }
+
+        // an absurdly late time that would drop everything under any finite
+        // window: no Drop is ever emitted
+        let ts_now = start + Duration::from_secs(600);
+        let actions = buffer
+            .next_snd_actions(ts_now, 5, false)
+            .collect::<Vec<_>>();
+        assert!(
+            !actions.iter().any(|a| matches!(a, Drop(_))),
+            "SenderDropDelay::Never must not drop: {actions:?}"
+        );
+        assert!(buffer.has_packets_to_send() || !actions.is_empty());
     }
 
     #[test]

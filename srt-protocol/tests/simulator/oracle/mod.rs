@@ -54,7 +54,7 @@
 //! |---|---|---|
 //! | D1 | ~~`too_late_packet_drop=false` permanently stalls~~ **fixed**: sender drop gated on the negotiated flag; receiver drains abandoned slots unconditionally | config is quasi-reliable; COMP-1/-3/-5 apply, [`completeness::no_drop_requests_without_tlpktdrop`] enforces COMP-4 |
 //! | D2 | ~~sender too-late drop ignores the negotiated TLPKTDROP flag~~ **fixed** with D1 (same gate) | COMP-4 enforces |
-//! | D3 | `SRTO_SNDDROPDELAY` parsed but never applied; window is `max(1.25×latency, 1s)` | COMP-2 uses the actual window |
+//! | D3 | ~~`SRTO_SNDDROPDELAY` parsed but never applied~~ **FIXED**: the window is `max(1.25×latency, 1s) + SNDDROPDELAY`, or disabled entirely for `-1` (`SenderDropDelay::Never`); srt-rs keeps its 1.25× base rather than libsrt's additive-latency base (local policy, not wire-negotiated) | COMP-2 checks the 1.25× base window (DST workloads run the default delay of 0) |
 //! | D6 | no release wakeup scheduled when the buffer front is a loss (+20ms..+300ms delay) | included in LAT-2 tolerance; [`latency::wakeup_granularity_after_loss`] documents |
 //! | D9 | FIXED: `rx_dropped_data` counts each undelivered packet once (belated arrivals moved to `rx_belated_data`) | CON-5 asserted |
 //! | D10 | FIXED: `tx_loss_data`/`tx_dropped_data` count packets; loss re-reports excluded | CON-6 updated |

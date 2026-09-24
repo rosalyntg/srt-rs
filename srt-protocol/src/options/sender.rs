@@ -2,6 +2,26 @@ use std::{default::Default, time::Duration};
 
 use super::*;
 
+/// SRTO_SNDDROPDELAY: how the sender's Too-Late-Packet-Drop window is set.
+///
+/// The window is only consulted when TLPKTDROP is negotiated on (see the D1
+/// fix); this option tunes it further.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SenderDropDelay {
+    /// `-1`: never drop on the sender — always retransmit a requested packet,
+    /// regardless of age (the receiver's own TLPKTDROP still applies).
+    Never,
+    /// Extra delay added on top of the base sender drop window. `0` (the
+    /// default) reproduces the base window exactly.
+    Extra(Duration),
+}
+
+impl Default for SenderDropDelay {
+    fn default() -> Self {
+        SenderDropDelay::Extra(Duration::ZERO)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Sender {
     // OptName	Since	Restrict	Type	Units	Default	Range	Dir	Entity
@@ -37,7 +57,7 @@ pub struct Sender {
     /// milliseconds). The minimum delay is 1000 + 2 * interval between sending ACKs milliseconds.
     ///
     /// Default: 0
-    pub drop_delay: Duration,
+    pub drop_delay: SenderDropDelay,
 
     /// SRTO_SNDBUF
     /// Sender Buffer Size. See SRTO_RCVBUF for more information.
@@ -122,7 +142,7 @@ impl Default for Sender {
     fn default() -> Self {
         Self {
             peer_latency: Duration::from_millis(120),
-            drop_delay: Duration::ZERO,
+            drop_delay: SenderDropDelay::Extra(Duration::ZERO),
             buffer_size: ByteCount(46592),
             bandwidth: Default::default(),
             flow_control_window_size: PacketCount(25600),
@@ -137,7 +157,9 @@ impl Validation for Sender {
 
     fn is_valid(&self) -> Result<(), Self::Error> {
         use OptionsError::*;
-        if self.flow_control_window_size < PacketCount(32) {
+        if self.peer_latency > MAX_LATENCY {
+            Err(LatencyOutOfRange(self.peer_latency, MAX_LATENCY))
+        } else if self.flow_control_window_size < PacketCount(32) {
             Err(FlowControlWindowMin(self.flow_control_window_size))
         } else {
             Ok(())

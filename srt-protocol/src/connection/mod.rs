@@ -72,6 +72,11 @@ pub struct ConnectionSettings {
     /// repeats loss reports until the loss is recovered or dropped
     pub nak_report: bool,
 
+    /// SRTO_SNDDROPDELAY: tunes (or, with `Never`, disables) the sender's
+    /// Too-Late-Packet-Drop window. Only consulted when TLPKTDROP is negotiated
+    /// on (see `too_late_packet_drop`).
+    pub snd_drop_delay: SenderDropDelay,
+
     /// The capability flags the peer advertised in its handshake
     pub peer_flags: SrtShakeFlags,
 
@@ -539,6 +544,7 @@ mod duplex_connection {
                 peer_idle_timeout: Duration::from_secs(5),
                 too_late_packet_drop: true,
                 nak_report: true,
+                snd_drop_delay: SenderDropDelay::default(),
                 peer_flags: SrtShakeFlags::SUPPORTED,
             },
             handshake: crate::protocol::handshake::Handshake::Connector,
