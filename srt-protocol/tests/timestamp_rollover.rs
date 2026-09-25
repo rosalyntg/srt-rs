@@ -50,6 +50,7 @@ fn timestamp_rollover() {
         too_late_packet_drop: true,
         nak_report: true,
         snd_drop_delay: SenderDropDelay::default(),
+        intensive_retransmission: false,
         peer_flags: SrtShakeFlags::SUPPORTED,
     };
 
@@ -75,6 +76,7 @@ fn timestamp_rollover() {
         too_late_packet_drop: true,
         nak_report: true,
         snd_drop_delay: SenderDropDelay::default(),
+        intensive_retransmission: false,
         peer_flags: SrtShakeFlags::SUPPORTED,
     };
 

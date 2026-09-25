@@ -184,6 +184,23 @@ impl RandomLossSimulation {
         self.build_inner(start, latency, recv_buffer_size, Some(init_seq_num))
     }
 
+    /// Like [`build`](Self::build) but lets the test adjust the (shared)
+    /// connection settings before the pair is split — e.g. to flip
+    /// SRTO_RETRANSMITALGO or advertise peer capability flags. The default
+    /// fixture models a peer that did NOT advertise NAKREPORT (peer_flags =
+    /// SUPPORTED only), which keeps the legacy suites' baselines pinned to
+    /// aggressive-equivalent retransmission; real-handshake suites
+    /// (full_lifecycle) negotiate the flags genuinely.
+    pub fn build_with_settings(
+        &mut self,
+        start: Instant,
+        latency: Duration,
+        recv_buffer_size: PacketCount,
+        customize: impl FnOnce(&mut ConnectionSettings),
+    ) -> (NetworkSimulator, DuplexConnection, DuplexConnection) {
+        self.build_inner_with(start, latency, recv_buffer_size, None, customize)
+    }
+
     fn build_inner(
         &mut self,
         start: Instant,
@@ -191,12 +208,24 @@ impl RandomLossSimulation {
         recv_buffer_size: PacketCount,
         init_seq_num: Option<SeqNumber>,
     ) -> (NetworkSimulator, DuplexConnection, DuplexConnection) {
+        self.build_inner_with(start, latency, recv_buffer_size, init_seq_num, |_| {})
+    }
+
+    fn build_inner_with(
+        &mut self,
+        start: Instant,
+        latency: Duration,
+        recv_buffer_size: PacketCount,
+        init_seq_num: Option<SeqNumber>,
+        customize: impl FnOnce(&mut ConnectionSettings),
+    ) -> (NetworkSimulator, DuplexConnection, DuplexConnection) {
         let mut sender = self.new_connection_settings(start, latency);
         // override after new_connection_settings so the rng stream (and thus
         // every other seeded value) is unchanged by the pin
         if let Some(init_seq_num) = init_seq_num {
             sender.init_seq_num = init_seq_num;
         }
+        customize(&mut sender);
         let receiver = ConnectionSettings {
             remote: (sender.remote.ip(), sender.remote.port().wrapping_add(1)).into(),
             remote_sockid: sender.local_sockid,
@@ -248,6 +277,7 @@ impl RandomLossSimulation {
             peer_idle_timeout: Duration::from_secs(5),
             too_late_packet_drop: true,
             nak_report: true,
+            intensive_retransmission: false,
             snd_drop_delay: SenderDropDelay::default(),
             peer_flags: SrtShakeFlags::SUPPORTED,
         }

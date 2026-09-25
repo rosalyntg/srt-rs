@@ -188,6 +188,7 @@ pub fn gen_access_control_response(
                 && hs.flags.contains(SrtShakeFlags::TLPKTDROP),
             nak_report: settings.nak_report,
             snd_drop_delay: settings.snd_drop_delay,
+            intensive_retransmission: settings.intensive_retransmission,
             peer_flags: hs.flags,
         },
     )
@@ -321,6 +322,7 @@ impl StartedInitiator {
                 && hs.flags.contains(SrtShakeFlags::TLPKTDROP),
             nak_report: self.settings.nak_report,
             snd_drop_delay: self.settings.snd_drop_delay,
+            intensive_retransmission: self.settings.intensive_retransmission,
             peer_flags: hs.flags,
         })
     }

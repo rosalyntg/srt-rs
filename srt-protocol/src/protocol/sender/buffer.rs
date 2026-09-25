@@ -26,6 +26,15 @@ pub struct SendBuffer {
     /// abandoning packets with a DropRequest (deviation D1, sender half).
     too_late_packet_drop: bool,
     flow_window_size: usize,
+    /// SRTO_RETRANSMITALGO: `true` retransmits on every NAK (the pre-1.4.4
+    /// libsrt behavior); `false` (default, "efficient") ignores a NAK for a
+    /// packet whose previous retransmission may still arrive in time.
+    intensive_retransmission: bool,
+    /// Whether the peer advertised periodic NAK reports (SrtShakeFlags::
+    /// NAKREPORT). The efficient algorithm is only sound with re-reports:
+    /// an ignored NAK must eventually be re-requested (libsrt's
+    /// m_bPeerNakReport gate, core.cpp:10052).
+    peer_nak_report: bool,
     buffer: VecDeque<SendBufferEntry>,
     max_buffer_size: usize,
     buffer_len_bytes: usize, // Invariant: buffer_len_bytes = sum of wire sizes of buffer
@@ -46,6 +55,12 @@ struct SendBufferEntry {
     // this is transmit count, including the one that may be lost
     // ie, the first time a packet is sent, this is one
     transmit_count: i32,
+    /// When this packet was last RETRANSMITTED — `None` until the first
+    /// retransmission; the original send does not arm it (libsrt's
+    /// m_tsRexmitTime, buffer_snd.cpp:213,527: zero at insertion, stamped
+    /// only by the retransmission read). The first NAK for a packet
+    /// therefore always passes the efficient-algorithm gate.
+    last_retransmit_time: Option<TimeStamp>,
 }
 
 type DroppedPackets = (PacketCount, ByteCount);
@@ -79,6 +94,8 @@ impl SendBuffer {
                 }
             },
             too_late_packet_drop: settings.too_late_packet_drop,
+            intensive_retransmission: settings.intensive_retransmission,
+            peer_nak_report: settings.peer_flags.contains(SrtShakeFlags::NAKREPORT),
             rtt: Rtt::default(),
             rto_queue: Default::default(),
         }
@@ -107,6 +124,7 @@ impl SendBuffer {
         self.buffer.push_back(SendBufferEntry {
             packet,
             transmit_count: 0,
+            last_retransmit_time: None,
         });
 
         result
@@ -243,6 +261,16 @@ impl SendBuffer {
 
     fn send_next_lost_packet(&mut self, ts_now: TimeStamp) -> Option<DataPacket> {
         while let Some(seq) = self.pop_lost_list() {
+            if self.suppress_retransmit(seq, ts_now) {
+                // SRTO_RETRANSMITALGO "efficient": the previous retransmission
+                // of this packet may still arrive in time, so this NAK is
+                // ignored. Like libsrt (packLostData: popLostSeq then
+                // checkRexmitRightTime, core.cpp:10036), the sequence stays
+                // consumed — the peer's periodic NAK report re-requests it if
+                // the in-flight copy was lost too, and the per-packet RTO is
+                // the backstop should those reports stop coming.
+                continue;
+            }
             match self.send_packet(ts_now, seq) {
                 Some(packet) => return Some(packet),
                 // a loss-list entry can refer to a packet no longer in the
@@ -260,6 +288,31 @@ impl SendBuffer {
             }
         }
         None
+    }
+
+    /// SRTO_RETRANSMITALGO's efficient-algorithm gate (libsrt
+    /// checkRexmitRightTime, core.cpp:10049): ignore a NAK for a packet whose
+    /// last RETRANSMISSION is younger than the suppression window — that copy
+    /// can still reach the receiver in time. The window is `SRTT − 4·RTTVar`
+    /// (deliberately conservative: a noisy RTT estimate shrinks it, clamped at
+    /// zero where it becomes inert). The gate requires the peer to send
+    /// periodic NAK reports — an ignored NAK must eventually be re-requested —
+    /// and never fires before the first retransmission (the original send does
+    /// not arm `last_retransmit_time`), so the first NAK always passes.
+    ///
+    /// The RTO retransmission path deliberately bypasses this gate: the
+    /// per-packet RTO is re-armed at every transmission with a period of at
+    /// least `SRTT + 4·RTTVar + 2·SYN`, which exceeds the suppression window,
+    /// so the gate would always pass by the time an RTO fires — and the RTO is
+    /// the safety net for exactly the case where NAK reports stop arriving.
+    fn suppress_retransmit(&self, seq: SeqNumber, ts_now: TimeStamp) -> bool {
+        if self.intensive_retransmission || !self.peer_nak_report {
+            return false;
+        }
+        let Some(last_retransmit) = self.get(seq).and_then(|e| e.last_retransmit_time) else {
+            return false;
+        };
+        ts_now - last_retransmit <= retransmit_suppression_window(&self.rtt)
     }
 
     fn send_next_rto_packet(&mut self, ts_now: TimeStamp) -> Option<DataPacket> {
@@ -298,6 +351,10 @@ impl SendBuffer {
         // clone packet first, then update retransmitted flag
         // this way, only the first will have it as false
         let packet = entry.packet.clone();
+        if entry.transmit_count >= 1 {
+            // this call is a retransmission: arm the efficient-algorithm gate
+            entry.last_retransmit_time = Some(ts_now);
+        }
         entry.packet.retransmitted = true;
         entry.transmit_count += 1;
 
@@ -400,6 +457,16 @@ impl SendBuffer {
     fn front_packet(&self) -> Option<SeqNumber> {
         self.buffer.front().map(|p| p.packet.seq_number)
     }
+}
+
+/// The efficient retransmission algorithm's suppression window: a NAK for a
+/// packet retransmitted more recently than this is ignored. libsrt computes
+/// `now − (SRTT − 4·RTTVar)` as the cutoff instant (core.cpp:10054); this is
+/// the same quantity expressed as a window, clamped at zero — with a noisy
+/// RTT estimate (variance ≥ mean/4) the gate is inert rather than wrong.
+/// Pure arithmetic over the saturating `TimeSpan` ops.
+fn retransmit_suppression_window(rtt: &Rtt) -> TimeSpan {
+    max(TimeSpan::ZERO, rtt.mean() - 4 * rtt.variance())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -763,6 +830,7 @@ mod test {
             too_late_packet_drop: true,
             nak_report: true,
             snd_drop_delay: SenderDropDelay::default(),
+            intensive_retransmission: false,
             peer_flags: SrtShakeFlags::SUPPORTED,
         }
     }
@@ -1425,6 +1493,112 @@ mod test {
         assert!(buffer.lost_list.is_empty());
     }
 
+    fn settings_with_retransmit(intensive: bool, peer_nak_report: bool) -> ConnectionSettings {
+        let mut peer_flags = SrtShakeFlags::SUPPORTED;
+        if peer_nak_report {
+            peer_flags |= SrtShakeFlags::NAKREPORT;
+        }
+        ConnectionSettings {
+            intensive_retransmission: intensive,
+            peer_flags,
+            ..new_settings()
+        }
+    }
+
+    /// Sends packets 0..=2 at `start`, sets a 100ms/5ms RTT estimate (gate
+    /// window = 100 − 4×5 = 80ms), and returns the buffer.
+    fn sent_buffer_with_rtt(settings: &ConnectionSettings) -> SendBuffer {
+        let start = TimeStamp::MIN;
+        let mut buffer = SendBuffer::new(settings);
+        for n in 0..=2 {
+            let _ = buffer.push_data(test_data_packet(n, false));
+        }
+        let sent = buffer.next_snd_actions(start, 3, false).count();
+        assert_eq!(sent, 3);
+        buffer
+            .update_largest_acked_seq_number(
+                SeqNumber(0),
+                None,
+                Some(Rtt::new(
+                    TimeSpan::from_millis(100),
+                    TimeSpan::from_millis(5),
+                )),
+            )
+            .unwrap();
+        buffer
+    }
+
+    fn nak_one(buffer: &mut SendBuffer, n: u32) {
+        let _ = buffer
+            .add_to_loss_list([SeqNumber(n)].iter().collect())
+            .count();
+    }
+
+    /// SRTO_RETRANSMITALGO = efficient (the default): a NAK re-report for a
+    /// packet whose previous retransmission is younger than SRTT − 4·RTTVar is
+    /// ignored — that copy may still arrive, and the peer's periodic NAK
+    /// report will re-request the packet if it was truly lost (libsrt
+    /// checkRexmitRightTime, core.cpp:10049).
+    #[test]
+    fn efficient_suppresses_rexmit_within_rtt_window() {
+        use SenderAction::*;
+        let start = TimeStamp::MIN;
+        let mut buffer = sent_buffer_with_rtt(&settings_with_retransmit(false, true));
+
+        // the first NAK always retransmits, even immediately after the
+        // ORIGINAL send: the original transmission does not arm the gate
+        nak_one(&mut buffer, 1);
+        let t1 = start + TimeSpan::from_millis(1);
+        let actions = buffer.next_snd_actions(t1, 1, false).collect::<Vec<_>>();
+        assert_eq!(actions, vec![nak_retransmit_packet(1)]);
+
+        // a re-report 10ms after that retransmission (window: 80ms) is
+        // suppressed: the sequence is consumed from the loss list and nothing
+        // is sent
+        nak_one(&mut buffer, 1);
+        let t2 = t1 + TimeSpan::from_millis(10);
+        let actions = buffer.next_snd_actions(t2, 1, false).collect::<Vec<_>>();
+        assert_eq!(actions, vec![WaitForInput]);
+        assert!(!buffer.has_packets_to_send());
+
+        // a re-report beyond the window retransmits again
+        nak_one(&mut buffer, 1);
+        let t3 = t1 + TimeSpan::from_millis(200);
+        let actions = buffer.next_snd_actions(t3, 1, false).collect::<Vec<_>>();
+        assert_eq!(actions, vec![nak_retransmit_packet(1)]);
+    }
+
+    /// SRTO_RETRANSMITALGO = aggressive: every NAK retransmits, however
+    /// recent the previous retransmission (today's behavior, pinned).
+    #[test]
+    fn aggressive_rexmits_every_nak() {
+        let start = TimeStamp::MIN;
+        let mut buffer = sent_buffer_with_rtt(&settings_with_retransmit(true, true));
+
+        for millis in [1, 2, 3] {
+            nak_one(&mut buffer, 1);
+            let t = start + TimeSpan::from_millis(millis);
+            let actions = buffer.next_snd_actions(t, 1, false).collect::<Vec<_>>();
+            assert_eq!(actions, vec![nak_retransmit_packet(1)], "at +{millis}ms");
+        }
+    }
+
+    /// Without the peer's periodic-NAK-report capability, a suppressed NAK
+    /// would never be re-requested, so the efficient algorithm must stand
+    /// down (libsrt's m_bPeerNakReport gate).
+    #[test]
+    fn no_peer_nak_report_disables_suppression() {
+        let start = TimeStamp::MIN;
+        let mut buffer = sent_buffer_with_rtt(&settings_with_retransmit(false, false));
+
+        for millis in [1, 2] {
+            nak_one(&mut buffer, 1);
+            let t = start + TimeSpan::from_millis(millis);
+            let actions = buffer.next_snd_actions(t, 1, false).collect::<Vec<_>>();
+            assert_eq!(actions, vec![nak_retransmit_packet(1)], "at +{millis}ms");
+        }
+    }
+
     fn settings_with_drop_delay(drop_delay: SenderDropDelay) -> ConnectionSettings {
         ConnectionSettings {
             snd_drop_delay: drop_delay,
@@ -1612,6 +1786,25 @@ mod test {
 #[cfg(kani)]
 mod verify {
     use super::*;
+
+    /// H9 — the efficient-retransmission suppression window is panic-free and
+    /// nonnegative over the FULL (mean, variance) space, including hostile
+    /// wire-fed RTT values (`Rtt::clamped` bounds what reaches the sender in
+    /// production, but the window must be sound without relying on it), and a
+    /// noisier estimate never widens it.
+    /// Input space: all (mean, variance) i32 microsecond pairs, plus a
+    /// second variance ≥ the first for monotonicity.
+    #[kani::proof]
+    fn retransmit_suppression_window_is_sound() {
+        let mean = TimeSpan::from_micros(kani::any());
+        let variance = TimeSpan::from_micros(kani::any());
+        let window = retransmit_suppression_window(&Rtt::new(mean, variance));
+        assert!(window >= TimeSpan::ZERO);
+
+        let noisier = TimeSpan::from_micros(kani::any());
+        kani::assume(noisier >= variance);
+        assert!(retransmit_suppression_window(&Rtt::new(mean, noisier)) <= window);
+    }
 
     fn any_seq() -> SeqNumber {
         let raw: u32 = kani::any();

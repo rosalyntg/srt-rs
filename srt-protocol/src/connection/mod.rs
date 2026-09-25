@@ -76,6 +76,11 @@ pub struct ConnectionSettings {
     /// Too-Late-Packet-Drop window. Only consulted when TLPKTDROP is negotiated
     /// on (see `too_late_packet_drop`).
     pub snd_drop_delay: SenderDropDelay,
+    /// SRTO_RETRANSMITALGO: `true` = aggressive (retransmit on every NAK),
+    /// `false` (default) = efficient — the sender ignores a NAK for a packet
+    /// whose previous retransmission may still arrive in time (requires the
+    /// peer to send periodic NAK reports; see `peer_flags`).
+    pub intensive_retransmission: bool,
 
     /// The capability flags the peer advertised in its handshake
     pub peer_flags: SrtShakeFlags,
@@ -545,6 +550,7 @@ mod duplex_connection {
                 too_late_packet_drop: true,
                 nak_report: true,
                 snd_drop_delay: SenderDropDelay::default(),
+                intensive_retransmission: false,
                 peer_flags: SrtShakeFlags::SUPPORTED,
             },
             handshake: crate::protocol::handshake::Handshake::Connector,

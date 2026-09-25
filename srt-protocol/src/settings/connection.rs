@@ -21,6 +21,10 @@ pub struct ConnInitSettings {
     pub statistics_interval: Duration,
     pub too_late_packet_drop: bool,
     pub nak_report: bool,
+    /// SRTO_RETRANSMITALGO: `true` = aggressive (retransmit on every NAK),
+    /// `false` (default) = efficient (ignore a NAK while the previous
+    /// retransmission may still arrive in time).
+    pub intensive_retransmission: bool,
     /// SRTO_SNDDROPDELAY: tunes (or disables) the sender's too-late drop window
     pub snd_drop_delay: options::SenderDropDelay,
     /// Receive buffer size in packets
@@ -157,6 +161,7 @@ impl From<options::SocketOptions> for ConnInitSettings {
             max_flow_size: options.sender.flow_control_window_size,
             too_late_packet_drop: options.receiver.too_late_packet_drop,
             nak_report: options.receiver.nak_report,
+            intensive_retransmission: options.sender.intensive_retransmission,
             snd_drop_delay: options.sender.drop_delay,
             rng,
         }

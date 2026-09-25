@@ -277,6 +277,19 @@ impl SocketData {
                     },
                 }
             }
+            (SRTO_RETRANSMITALGO, (_, Some(o))) => {
+                // 0 = aggressive (intensive), 1 = efficient (the default)
+                o.sender.intensive_retransmission = match extract_int(optval, optlen)? {
+                    0 => true,
+                    1 => false,
+                    _ => {
+                        return Err(SrtError::new(
+                            SRT_EINVPARAM,
+                            "retransmitalgo must be 0 or 1",
+                        ))
+                    }
+                };
+            }
             (SRTO_PAYLOADSIZE, (_, Some(o))) => {
                 o.sender.max_payload_size = PacketSize(
                     extract_int(optval, optlen)?
@@ -332,6 +345,16 @@ impl SocketData {
                 }
                 (SRTO_RCVLATENCY, _, _, Some(cs)) => {
                     Int(cs.recv_tsbpd_latency.as_millis() as c_int)
+                }
+                (SRTO_RETRANSMITALGO, _, Some(opts), _) => {
+                    Int(if opts.sender.intensive_retransmission {
+                        0
+                    } else {
+                        1
+                    })
+                }
+                (SRTO_RETRANSMITALGO, _, _, Some(cs)) => {
+                    Int(if cs.intensive_retransmission { 0 } else { 1 })
                 }
                 (SRTO_PEERLATENCY, _, Some(opts), _) => {
                     Int(opts.sender.peer_latency.as_millis() as c_int)
