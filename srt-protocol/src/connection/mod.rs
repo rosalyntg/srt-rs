@@ -901,6 +901,113 @@ mod duplex_connection {
         })
     }
 
+    fn test_data_retransmitted(seq: u32, msg: u32, sent_elapsed: Duration) -> Packet {
+        match test_data(seq, PacketLocation::ONLY, msg, sent_elapsed) {
+            Data(mut data) => {
+                data.retransmitted = true;
+                Data(data)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// D22 (fixed): receive statistics classify like libsrt —
+    /// `rx_unique_data` by NOVELTY (every first successful admission, whether
+    /// the carrying datagram was original or retransmitted;
+    /// libsrt `pktRecvUniqueTotal`, core.cpp:11163), and `rx_retransmit_data`
+    /// by the WIRE R-BIT (every retransmitted-flagged arrival, novel or
+    /// duplicate; libsrt `pktRcvRetransTotal`, core.cpp:11270). The two
+    /// overlap: a recovered first-copy counts in both.
+    #[test]
+    fn receive_stats_classify_by_novelty_and_wire_flag() {
+        let start = Instant::now();
+        let mut connection = DuplexConnection::new(new_connection(start));
+        let now = start;
+
+        // anchor the receiver's remote clock (plausible first control sample)
+        let keepalive = Control(ControlPacket {
+            timestamp: TimeStamp::MIN,
+            dest_sockid: local_sockid(),
+            control_type: KeepAlive,
+        });
+        connection.handle_packet_input(now, Ok((keepalive, remote_addr())));
+
+        let recv = |connection: &mut DuplexConnection, packet: Packet| {
+            connection.handle_packet_input(now, Ok((packet, remote_addr())));
+        };
+
+        // original novel arrival: unique, not retransmit
+        recv(
+            &mut connection,
+            test_data(0, PacketLocation::ONLY, 0, Duration::ZERO),
+        );
+        assert_eq!(connection.statistics().rx_unique_data, 1);
+        assert_eq!(connection.statistics().rx_retransmit_data, 0);
+
+        // jump ahead: slots Lost(1), Lost(2), Received(4)
+        recv(
+            &mut connection,
+            test_data(4, PacketLocation::ONLY, 4, Duration::from_millis(8)),
+        );
+        assert_eq!(connection.statistics().rx_unique_data, 2);
+
+        // retransmitted RECOVERED first-copy: novel, so unique — AND an R-bit
+        // arrival, so retransmit. The categories overlap (libsrt semantics).
+        recv(
+            &mut connection,
+            test_data_retransmitted(1, 1, Duration::from_millis(2)),
+        );
+        assert_eq!(
+            connection.statistics().rx_unique_data,
+            3,
+            "a recovered first-copy is unique: whichever packet comes first counts"
+        );
+        assert_eq!(
+            connection.statistics().rx_retransmit_data,
+            1,
+            "and it is also a retransmitted arrival"
+        );
+        let unique_bytes = connection.statistics().rx_unique_bytes;
+
+        // ORIGINAL-flagged reordered arrival filling a Lost slot: novel, so
+        // unique — but not an R-bit arrival
+        recv(
+            &mut connection,
+            test_data(2, PacketLocation::ONLY, 2, Duration::from_millis(4)),
+        );
+        assert_eq!(connection.statistics().rx_unique_data, 4);
+        assert_eq!(
+            connection.statistics().rx_retransmit_data,
+            1,
+            "a reordered original is not a retransmission"
+        );
+        assert!(
+            connection.statistics().rx_unique_bytes > unique_bytes,
+            "unique bytes track unique packets"
+        );
+
+        // retransmitted DUPLICATE: not novel (no unique), but still an R-bit
+        // arrival (libsrt counts it before the duplicate check)
+        recv(
+            &mut connection,
+            test_data_retransmitted(0, 0, Duration::ZERO),
+        );
+        assert_eq!(connection.statistics().rx_unique_data, 4);
+        assert_eq!(
+            connection.statistics().rx_retransmit_data,
+            2,
+            "a retransmitted duplicate still counts as a retransmitted arrival"
+        );
+
+        // original duplicate: neither
+        recv(
+            &mut connection,
+            test_data(4, PacketLocation::ONLY, 4, Duration::from_millis(8)),
+        );
+        assert_eq!(connection.statistics().rx_unique_data, 4);
+        assert_eq!(connection.statistics().rx_retransmit_data, 2);
+    }
+
     /// Run the timers and drain the output queue, like the event loop does.
     fn pump(connection: &mut DuplexConnection, now: Instant) -> Vec<Packet> {
         let _ = connection.check_timers(now);

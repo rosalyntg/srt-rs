@@ -154,18 +154,21 @@ pub(super) fn received_matches_delivered(
 ///
 /// libsrt V-4: every uniquely sent packet is either delivered-unique or dropped —
 /// `pktRecvUniqueTotal + pktRcvDropTotal ≈ pktSentUniqueTotal`. With deviations
-/// D9 (double-counted receiver drops) and D11 (uncounted sender drops) fixed,
-/// each first-copy admission increments exactly one of `rx_unique_data` /
-/// `rx_retransmit_data` (srt-rs splits recovered first-copies into the latter —
-/// deviation **D22**, so the law sums both), and each never-delivered sequence
-/// number the receiver learns about increments `rx_dropped_data` exactly once
-/// (at DropRequest marking or at the too-late drain, whichever first).
+/// D9 (double-counted receiver drops), D11 (uncounted sender drops), and D22
+/// (recovered first-copies miscounted as non-unique) fixed, `rx_unique_data`
+/// is novelty-based exactly like libsrt's `pktRecvUniqueTotal` — every first
+/// successful admission counts, original or retransmitted alike — so the
+/// identity applies directly, and each never-delivered sequence number the
+/// receiver learns about increments `rx_dropped_data` exactly once (at
+/// DropRequest marking or at the too-late drain, whichever first).
+/// `rx_retransmit_data` no longer participates: it is an R-bit arrival count
+/// that overlaps `rx_unique_data` (a recovered first-copy is in both).
 ///
-/// Therefore `rx_unique + rx_retransmit + rx_dropped ≤ tx_unique` must hold:
-/// an overcount means a packet was counted twice (the D9 bug class) and is a
-/// **hard** violation. A shortfall is legitimate — the receiver cannot count
-/// what it never learns about — and is reported as an observation. Documented
-/// error terms for the shortfall:
+/// Therefore `rx_unique + rx_dropped ≤ tx_unique` must hold: an overcount
+/// means a packet was counted twice (the D9/D22 bug class) and is a **hard**
+/// violation. A shortfall is legitimate — the receiver cannot count what it
+/// never learns about — and is reported as an observation. Documented error
+/// terms for the shortfall:
 /// - originals still in flight (or lost) when the receiver closed,
 /// - tail losses never followed by a later packet (no gap ⇒ no loss record),
 /// - an orphaned receiver's close clears the buffer without draining it.
@@ -176,7 +179,7 @@ pub(super) fn cross_side_delivery_law(
     receiver: &SocketStatistics,
     report: &mut Report,
 ) {
-    let lhs = receiver.rx_unique_data + receiver.rx_retransmit_data + receiver.rx_dropped_data;
+    let lhs = receiver.rx_unique_data + receiver.rx_dropped_data;
     let rhs = sender.tx_unique_data;
     if lhs > rhs {
         report.violation(
@@ -184,7 +187,7 @@ pub(super) fn cross_side_delivery_law(
             Clause::Con5,
             None,
             format!(
-                "rx_unique + rx_retransmit + rx_dropped = {lhs} exceeds \
+                "rx_unique + rx_dropped = {lhs} exceeds \
                  tx_unique_data = {rhs}: some packet was counted twice"
             ),
         );
@@ -192,7 +195,7 @@ pub(super) fn cross_side_delivery_law(
         report.observe(
             "CON-5",
             format!(
-                "rx_unique + rx_retransmit + rx_dropped = {lhs} vs tx_unique_data = {rhs} \
+                "rx_unique + rx_dropped = {lhs} vs tx_unique_data = {rhs} \
                  (shortfall {}: in-flight tail, unheard tail losses, or orphan close)",
                 rhs - lhs
             ),
@@ -205,8 +208,6 @@ pub(super) fn cross_side_delivery_law(
 /// The following reference identities are **deliberately not asserted** against
 /// srt-rs statistics; each is blocked by a known deviation (module-level table):
 ///
-/// - `rx_unique_data` as libsrt `pktRecvUniqueTotal` — **D22**: recovered
-///   first-copies count in `rx_retransmit_data` instead; CON-5 sums both.
 /// - the permanently-zero fields (rx_loss_bytes, tx_retransmit_bytes,
 ///   tx_unique_bytes, rx_belated_time, rx_acknowledged_data/bytes,
 ///   tx_buffer_time, tx/rx_buffer_available_bytes) — never written. With the
