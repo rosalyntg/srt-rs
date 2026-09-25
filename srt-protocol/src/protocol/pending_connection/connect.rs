@@ -316,6 +316,7 @@ mod test {
                 too_late_packet_drop: true,
                 nak_report: true,
                 snd_drop_delay: Default::default(),
+                intensive_retransmission: false,
             },
             sid,
             random(),
