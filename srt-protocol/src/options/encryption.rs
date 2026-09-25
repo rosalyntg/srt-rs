@@ -9,8 +9,6 @@ use super::*;
 // https://github.com/Haivision/srt/blob/master/docs/features/encryption.md
 #[derive(Clone, Default, Debug, Eq, PartialEq)]
 pub struct Encryption {
-    // TODO: support unspecified key length
-    //  also check to ensure we implement key negotiation algorithm correctly
     /// SRTO_PBKEYLEN
     ///
     /// Encryption key length.
@@ -52,6 +50,17 @@ pub struct Encryption {
     /// may also override the PBKEYLEN 32 set by the sender to value 16 if such value was used by
     /// the receiver. The Responder party is the Listener in a Caller-Listener arrangement. In
     /// Rendezvous it's a matter of luck which party becomes the Responder.
+    ///
+    /// Implementation (matching libsrt in concept): an initiator adopts the key
+    /// size the responder advertised in its induction/rendezvous handshake
+    /// before generating key material
+    /// (`pending_connection::hsv5::resolve_advertised_key_size`, mirroring
+    /// `CUDT::checkUpdateCryptoKeyLen`), keeping its own only when it is the
+    /// designated sender ([`KeyNegotiation::PrioritizeAsSender`], SRTO_SENDER).
+    /// A responder then takes the key length from the key material it receives,
+    /// whatever its own setting says (`CCryptoControl::processSrtMsg_KMREQ`) —
+    /// which is how the Listener's value comes to win. With neither party
+    /// setting a value, both key at the effective 16.
     pub key_size: KeySize,
 
     pub key_negotiation: KeyNegotiation,
@@ -253,6 +262,10 @@ impl KeySize {
         }
     }
 
+    /// The *effective* key length: `Unspecified` (PBKEYLEN=0) only means "not
+    /// advertised, adopt the peer's"; once negotiation has run with nothing to
+    /// adopt, it resolves to 16 like the reference implementation
+    /// (`CCryptoControl::init`, crypto.cpp:904-907).
     pub fn as_usize(self) -> usize {
         use KeySize::*;
         match self {
@@ -260,6 +273,28 @@ impl KeySize {
             AES128 => 16,
             AES192 => 24,
             AES256 => 32,
+        }
+    }
+
+    /// The key size for a stream encryption key of `len` bytes, or `None` if
+    /// no AES key has that length. Used to adopt a peer's PBKEYLEN from its
+    /// key material, where the length is attacker controlled.
+    pub fn try_from_sek_len(len: usize) -> Option<Self> {
+        use KeySize::*;
+        match len {
+            16 => Some(AES128),
+            24 => Some(AES192),
+            32 => Some(AES256),
+            _ => None,
+        }
+    }
+
+    /// `Unspecified` resolved to its effective value — what the key material
+    /// this side generates will actually carry.
+    pub fn resolved(self) -> Self {
+        match self {
+            KeySize::Unspecified => KeySize::AES128,
+            key_size => key_size,
         }
     }
 }

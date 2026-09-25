@@ -15,9 +15,20 @@ use crate::{
 };
 
 use super::{
-    hsv5::{gen_hsv5_response, start_hsv5_initiation, GenHsv5Result, StartedInitiator},
+    hsv5::{
+        gen_hsv5_response, resolve_advertised_key_size, start_hsv5_initiation, GenHsv5Result,
+        StartedInitiator,
+    },
     ConnectError, ConnectionReject, ConnectionResult,
 };
+
+/// The PBKEYLEN the peer advertised in its handshake, if any.
+fn advertised_key_size(info: &HandshakeControlInfo) -> KeySize {
+    match &info.info {
+        HandshakeVsInfo::V5(hs) => hs.key_size,
+        _ => KeySize::Unspecified,
+    }
+}
 
 // Debug doubles as the stateright model's state fingerprint (within-run
 // stable); Clone lets the model checker snapshot states. Both mechanical.
@@ -68,7 +79,7 @@ impl Rendezvous {
                     shake_type: ShakeType::Waveahand,
                     peer_addr: local_addr.ip(),
                     syn_cookie: cookie, // TODO: !!
-                    info: Rendezvous::empty_flags(),
+                    info: Rendezvous::empty_flags(&init_settings),
                 }),
             }
             .into(),
@@ -117,8 +128,18 @@ fn extract_ext_info(
 }
 
 impl Rendezvous {
-    fn empty_flags() -> HandshakeVsInfo {
-        HandshakeVsInfo::V5(HsV5Info::default())
+    /// A handshake with no extensions — but still advertising this side's
+    /// PBKEYLEN, which whichever side ends up the initiator adopts before
+    /// keying (libsrt core.cpp:3804).
+    fn empty_flags(init_settings: &ConnInitSettings) -> HandshakeVsInfo {
+        HandshakeVsInfo::V5(HsV5Info {
+            key_size: init_settings
+                .key_settings
+                .as_ref()
+                .map(|ks| ks.key_size)
+                .unwrap_or(KeySize::Unspecified),
+            ..HsV5Info::default()
+        })
     }
 
     fn transition(&mut self, state: RendezvousState) {
@@ -239,6 +260,10 @@ impl Rendezvous {
 
         match (info.shake_type, role) {
             (ShakeType::Waveahand, Initiator) => {
+                // adopt the peer's advertised PBKEYLEN before keying (in
+                // rendezvous it is a matter of luck which side is the initiator,
+                // so both parties are expected to agree on PBKEYLEN up front)
+                resolve_advertised_key_size(&mut self.init_settings, advertised_key_size(info));
                 // NOTE: streamid not supported in rendezvous
                 let (hsv5, initiator) =
                     start_hsv5_initiation(self.init_settings.clone(), None, now);
@@ -250,7 +275,7 @@ impl Rendezvous {
             (ShakeType::Waveahand, Responder) => {
                 self.starting_seqnum = info.init_seq_num; // responder, take initiator's seqnum
                 self.transition(AttentionResponder(now));
-                self.send_conclusion(info.socket_id, Rendezvous::empty_flags())
+                self.send_conclusion(info.socket_id, Rendezvous::empty_flags(&self.init_settings))
             }
             (ShakeType::Conclusion, role) => {
                 let ext_info = match extract_ext_info(info) {
@@ -285,6 +310,10 @@ impl Rendezvous {
                         hsv5
                     }
                     (Initiator, None) => {
+                        resolve_advertised_key_size(
+                            &mut self.init_settings,
+                            advertised_key_size(info),
+                        );
                         let (hsv5, initiator) =
                             start_hsv5_initiation(self.init_settings.clone(), None, now); // NOTE: streamid not supported in rendezvous
                         self.transition(FineInitiator(hsv5.clone(), initiator));
@@ -314,8 +343,10 @@ impl Rendezvous {
         match info.shake_type {
             ShakeType::Conclusion => match extract_ext_info(info) {
                 Ok(Some(SrtControlPacket::HandshakeResponse(_))) => {
-                    let agreement =
-                        self.gen_packet(ShakeType::Agreement, Rendezvous::empty_flags());
+                    let agreement = self.gen_packet(
+                        ShakeType::Agreement,
+                        Rendezvous::empty_flags(&self.init_settings),
+                    );
 
                     let settings =
                         match initiator.finish_hsv5_initiation(info, self.remote_public, now) {
@@ -438,8 +469,10 @@ impl Rendezvous {
                             Err(e) => return NotHandled(e),
                         };
 
-                    let agreement =
-                        self.gen_packet(ShakeType::Agreement, Rendezvous::empty_flags());
+                    let agreement = self.gen_packet(
+                        ShakeType::Agreement,
+                        Rendezvous::empty_flags(&self.init_settings),
+                    );
 
                     // TODO: not sure if this should return Some for agreement. A test was failing without it but check spec
                     self.set_connected(connection, Some(agreement.clone()), Some(agreement))
@@ -473,7 +506,10 @@ impl Rendezvous {
         self.set_connected(
             connection,
             None,
-            Some(self.gen_packet(ShakeType::Agreement, Rendezvous::empty_flags())),
+            Some(self.gen_packet(
+                ShakeType::Agreement,
+                Rendezvous::empty_flags(&self.init_settings),
+            )),
         )
     }
 

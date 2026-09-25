@@ -69,6 +69,14 @@ impl StreamEncryptionKeys {
         self.cipher
     }
 
+    /// The negotiated key length — for keys unwrapped from a peer's key
+    /// material this is the peer's PBKEYLEN, which this side adopts.
+    pub fn key_size(&self) -> KeySize {
+        let key = self.even_key.as_ref().or(self.odd_key.as_ref());
+        key.and_then(|key| KeySize::try_from_sek_len(key.len()))
+            .unwrap_or(KeySize::Unspecified)
+    }
+
     pub fn commission_next_key(
         &mut self,
         active_sek: DataEncryption,
@@ -104,7 +112,6 @@ impl StreamEncryptionKeys {
             return Err(UnsupportedCipher(key_material.cipher));
         }
         let salt = Salt::try_from(key_material.salt.as_slice()).map_err(|_| InvalidSaltLength)?;
-        let kek = KeyEncryptionKey::new(key_settings, &salt);
 
         // a message with no key flags carries no keys at all (the parser then
         // yields just the 8-byte wrap IV) — reject it before AES key unwrap,
@@ -113,16 +120,39 @@ impl StreamEncryptionKeys {
             return Err(NoKeys);
         }
 
-        if key_material.key_flags.bits().count_ones() as usize * key_settings.key_size.as_usize()
-            + 8
-            != key_material.wrapped_keys.len()
-        {
-            return Err(KeyMaterialError::InvalidKeyFlags(
-                key_material.key_flags,
-                key_settings.key_size,
-                key_material.wrapped_keys.len(),
-            ));
-        }
+        // PBKEYLEN negotiation: the SEK length is the one in the message, not
+        // the local setting — the local PBKEYLEN only influenced what this side
+        // advertised in the handshake. libsrt derives it the same way
+        // (hcryptMsg_KM_GetSekLen) and overwrites its own key length with it
+        // unconditionally (crypto.cpp:205-220). The length is attacker
+        // controlled, so it must divide evenly and name a real AES key size.
+        // (at least one key flag is set, so the count is never zero)
+        let key_count = key_material.key_flags.bits().count_ones() as usize;
+        let keys_len = key_material.wrapped_keys.len().saturating_sub(8);
+        let sek_len = keys_len / key_count;
+        // the keys must account for the whole message (a too-short message
+        // leaves keys_len at 0, which no key size matches)
+        let key_size =
+            KeySize::try_from_sek_len(sek_len).filter(|_| sek_len * key_count == keys_len);
+        let key_size = match key_size {
+            Some(key_size) => key_size,
+            None => {
+                return Err(KeyMaterialError::InvalidKeyFlags(
+                    key_material.key_flags,
+                    key_settings.key_size,
+                    key_material.wrapped_keys.len(),
+                ))
+            }
+        };
+        // the key encryption key is derived at the adopted length, like the
+        // reference implementation's single keylen for both contexts
+        let kek = KeyEncryptionKey::new(
+            &KeySettings {
+                key_size,
+                passphrase: key_settings.passphrase.clone(),
+            },
+            &salt,
+        );
 
         let wrapped_keys = key_material.wrapped_keys.as_slice();
         let keys = kek
@@ -480,6 +510,68 @@ mod test {
         let res = StreamEncryptionKeys::unwrap_from(&key_settings(), &key_material);
 
         assert_eq!(res, Err(KeyMaterialError::NoKeys));
+    }
+
+    #[test]
+    fn adopts_peer_key_size() {
+        // PBKEYLEN negotiation: the key length that matters is the one in the
+        // key material, not the local setting. libsrt's responder overwrites
+        // its own key length with the received SEK length unconditionally
+        // ("it doesn't make sense to somehow keep the original setting because
+        // it will only make KMX impossible" — crypto.cpp:205-220), so an
+        // AES-256 peer must be unwrapped as AES-256 whether the local PBKEYLEN
+        // is 0 (Unspecified) or an explicit, differing value.
+        let peer = KeySettings {
+            key_size: KeySize::AES256,
+            passphrase: "password123".into(),
+        };
+        let keys =
+            StreamEncryptionKeys::new_random(KeySize::AES256, CipherType::Ctr, &mut test_rng());
+        let km = keys.wrap_with(&peer).unwrap();
+
+        for local_size in [KeySize::Unspecified, KeySize::AES128, KeySize::AES256] {
+            let local = KeySettings {
+                key_size: local_size,
+                passphrase: "password123".into(),
+            };
+            let unwrapped = StreamEncryptionKeys::unwrap_from(&local, &km).unwrap();
+            assert_eq!(unwrapped, keys, "local PBKEYLEN {local_size:?}");
+            assert_eq!(unwrapped.key_size(), KeySize::AES256);
+        }
+    }
+
+    #[test]
+    fn rejects_implausible_key_size() {
+        // the SEK length is derived from the wrapped-key length, which is
+        // attacker-controlled: only 16/24/32 may be accepted
+        let make = |key_flags: KeyFlags, wrapped_len: usize| KeyingMaterialMessage {
+            pt: PacketType::KeyingMaterial,
+            key_flags,
+            keki: 0,
+            cipher: CipherType::Ctr,
+            auth: Auth::None,
+            salt: b"\x00\x00\x00\x00\x00\x00\x00\x00\x85\x2c\x3c\xcd\x02\x65\x1a\x22"[..].into(),
+            wrapped_keys: vec![0u8; wrapped_len],
+        };
+
+        // 20-byte "key"
+        assert_matches!(
+            StreamEncryptionKeys::unwrap_from(&key_settings(), &make(KeyFlags::EVEN, 8 + 20)),
+            Err(KeyMaterialError::InvalidKeyFlags(..))
+        );
+        // two keys that don't divide evenly
+        assert_matches!(
+            StreamEncryptionKeys::unwrap_from(
+                &key_settings(),
+                &make(KeyFlags::EVEN | KeyFlags::ODD, 8 + 33)
+            ),
+            Err(KeyMaterialError::InvalidKeyFlags(..))
+        );
+        // no key bytes at all
+        assert_matches!(
+            StreamEncryptionKeys::unwrap_from(&key_settings(), &make(KeyFlags::EVEN, 8)),
+            Err(KeyMaterialError::InvalidKeyFlags(..))
+        );
     }
 
     #[test]

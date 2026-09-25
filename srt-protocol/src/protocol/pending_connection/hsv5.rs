@@ -101,14 +101,13 @@ pub fn gen_access_control_response(
                 ));
             }
 
-            let key_size_mismatch = incoming.key_size != KeySize::Unspecified
-                && key_settings.key_size != KeySize::Unspecified
-                && key_settings.key_size != incoming.key_size;
-            let cipher = if key_size_mismatch {
-                None
-            } else {
-                CipherSettings::new(key_settings, &settings.key_refresh, km, &mut rng).ok()
-            };
+            // PBKEYLEN negotiation, responder side: the key length comes from
+            // the initiator's key material, whatever this side's PBKEYLEN says
+            // (libsrt crypto.cpp:205-220). A responder that insisted on its own
+            // would reject every peer with a different PBKEYLEN — including an
+            // AES-256 caller reaching a listener left at the default 0.
+            let cipher =
+                CipherSettings::new(key_settings, &settings.key_refresh, km, &mut rng).ok();
             match cipher {
                 Some(cipher) => Some(cipher),
                 // SRTO_ENFORCEDENCRYPTION=false: a passphrase/key-size
@@ -192,6 +191,28 @@ pub fn gen_access_control_response(
             peer_flags: hs.flags,
         },
     )
+}
+
+/// PBKEYLEN negotiation, initiator side: adopt the key length the responder
+/// advertised in its induction (or rendezvous) handshake, before generating the
+/// key material that the responder will in turn adopt.
+///
+/// This mirrors libsrt's `CUDT::checkUpdateCryptoKeyLen` (core.cpp:5312):
+/// a peer that advertises nothing (PBKEYLEN=0) changes nothing; otherwise the
+/// peer's value is adopted — even over an explicit local one — unless this side
+/// is the designated sender (`SRTO_SENDER`, [`KeyNegotiation::PrioritizeAsSender`]).
+/// It is how a listener's PBKEYLEN comes to "win" in a caller-listener pair,
+/// since the responder itself just takes whatever the key material carries.
+pub fn resolve_advertised_key_size(settings: &mut ConnInitSettings, advertised: KeySize) {
+    let prioritize_as_sender =
+        matches!(settings.key_negotiation, KeyNegotiation::PrioritizeAsSender);
+    if let Some(key_settings) = &mut settings.key_settings {
+        let conflict =
+            key_settings.key_size != KeySize::Unspecified && key_settings.key_size != advertised;
+        if advertised != KeySize::Unspecified && !(conflict && prioritize_as_sender) {
+            key_settings.key_size = advertised;
+        }
+    }
 }
 
 #[derive(Debug, Clone)] // TOOD: make not clone
@@ -425,20 +446,112 @@ mod tests {
         }
     }
 
-    // formerly unimplemented!("Key size mismatch"), remotely reachable
+    fn assert_accepts_with_key_size(result: GenHsv5Result, expected: KeySize) {
+        match result {
+            GenHsv5Result::Accept(HandshakeVsInfo::V5(info), settings) => {
+                assert_eq!(info.key_size, expected, "advertised key size");
+                assert_eq!(
+                    settings.cipher.expect("keyed").key_settings.key_size,
+                    expected,
+                    "resolved key size"
+                );
+            }
+            GenHsv5Result::Accept(i, _) => panic!("expected v5 info, got {i:?}"),
+            GenHsv5Result::NotHandled(e) => panic!("expected accept, got not handled: {e}"),
+            GenHsv5Result::Reject(r) => panic!("expected accept, got rejection: {r:?}"),
+        }
+    }
+
+    // PBKEYLEN negotiation, responder side: the responder takes the key length
+    // from the initiator's key material unconditionally (libsrt crypto.cpp:220,
+    // "Overwrite the key length anyway"). Its own PBKEYLEN only has an effect
+    // through the value it advertised in the induction response, which the
+    // initiator already adopted before generating this key material.
     #[test]
-    fn key_size_mismatch_rejects() {
+    fn responder_adopts_peer_key_size() {
+        for local_size in [KeySize::Unspecified, KeySize::AES128, KeySize::AES256] {
+            let mut settings = ConnInitSettings {
+                key_settings: Some(test_key_settings(local_size)),
+                ..Default::default()
+            };
+            let peer_key_settings = test_key_settings(KeySize::AES256);
+            let result = respond(
+                &mut settings,
+                incoming(KeySize::AES256, Some(kmreq(&peer_key_settings))),
+            );
+
+            assert_accepts_with_key_size(result, KeySize::AES256);
+        }
+    }
+
+    // both parties at the default PBKEYLEN=0: the effective key length is 16
+    #[test]
+    fn responder_defaults_to_aes128_when_both_unspecified() {
         let mut settings = ConnInitSettings {
-            key_settings: Some(test_key_settings(KeySize::AES128)),
+            key_settings: Some(test_key_settings(KeySize::Unspecified)),
             ..Default::default()
         };
-        let peer_key_settings = test_key_settings(KeySize::AES256);
+        let peer_key_settings = test_key_settings(KeySize::Unspecified);
         let result = respond(
             &mut settings,
-            incoming(KeySize::AES256, Some(kmreq(&peer_key_settings))),
+            incoming(KeySize::Unspecified, Some(kmreq(&peer_key_settings))),
         );
 
-        assert_rejects_with(result, CoreRejectReason::BadSecret);
+        assert_accepts_with_key_size(result, KeySize::AES128);
+    }
+
+    // PBKEYLEN negotiation, initiator side: libsrt's CUDT::checkUpdateCryptoKeyLen
+    // (core.cpp:5312) applied to the key size advertised in the induction response
+    #[test]
+    fn initiator_resolves_advertised_key_size() {
+        let resolve = |local, negotiation, peer| {
+            let mut settings = ConnInitSettings {
+                key_settings: Some(test_key_settings(local)),
+                key_negotiation: negotiation,
+                ..Default::default()
+            };
+            resolve_advertised_key_size(&mut settings, peer);
+            settings.key_settings.unwrap().key_size
+        };
+        use KeyNegotiation::*;
+        use KeySize::*;
+
+        // peer advertises nothing (PBKEYLEN=0): keep ours
+        assert_eq!(resolve(AES256, EnforceSymmetric, Unspecified), AES256);
+        // we are at the default: adopt the peer's
+        assert_eq!(resolve(Unspecified, EnforceSymmetric, AES256), AES256);
+        // conflict: the peer's value wins...
+        assert_eq!(resolve(AES256, EnforceSymmetric, AES192), AES192);
+        // ...unless this side is the designated sender (SRTO_SENDER)
+        assert_eq!(resolve(AES256, PrioritizeAsSender, AES192), AES256);
+        // no passphrase: nothing to resolve
+        let mut unkeyed = ConnInitSettings::default();
+        resolve_advertised_key_size(&mut unkeyed, AES256);
+        assert_eq!(unkeyed.key_settings, None);
+    }
+
+    // the key material an initiator sends must use the resolved length
+    #[test]
+    fn initiator_keys_at_resolved_key_size() {
+        let mut settings = ConnInitSettings {
+            key_settings: Some(test_key_settings(KeySize::Unspecified)),
+            ..Default::default()
+        };
+        resolve_advertised_key_size(&mut settings, KeySize::AES256);
+        let (info, _) = start_hsv5_initiation(settings, None, Instant::now());
+        match info {
+            HandshakeVsInfo::V5(info) => {
+                assert_eq!(info.key_size, KeySize::AES256);
+                match info.ext_km {
+                    Some(SrtControlPacket::KeyRefreshRequest(km)) => {
+                        // 8-byte wrap IV + two 32-byte keys
+                        assert_eq!(km.wrapped_keys.len(), 8 + 64);
+                    }
+                    km => panic!("expected key material, got {km:?}"),
+                }
+            }
+            i => panic!("expected v5 info, got {i:?}"),
+        }
     }
 
     // formerly unimplemented!("expected no secrets"), remotely reachable
