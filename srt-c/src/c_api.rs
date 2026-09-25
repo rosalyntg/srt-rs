@@ -873,6 +873,13 @@ pub extern "C" fn srt_bstats(
     perf.pktRcvDropTotal = stats.rx_dropped_data as c_int;
     perf.pktRcvUndecryptTotal = stats.rx_decrypt_errors as c_int;
     perf.pktRcvBelated = stats.rx_belated_data as i64;
+    // semantically exact since D22's fix: rx_unique_data is novelty-based,
+    // matching pktRecvUniqueTotal ("first arrived", recovered copies included).
+    // rx_retransmit_data matches pktRcvRetransTotal, but this struct only has
+    // the interval-based pktRcvRetrans, which stays zero like all interval stats.
+    perf.pktSentUniqueTotal = stats.tx_unique_data as i64;
+    perf.pktRecvUniqueTotal = stats.rx_unique_data as i64;
+    perf.byteRecvUniqueTotal = stats.rx_unique_bytes;
     perf.byteSentTotal = stats.tx_bytes;
     perf.byteRecvTotal = stats.rx_bytes;
     perf.byteSndDropTotal = stats.tx_dropped_bytes;

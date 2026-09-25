@@ -65,14 +65,12 @@ pub struct SocketStatistics {
     /// original or, in case of loss, retransmitted or recovered by the packet filter. Whichever
     /// packet comes first is taken into account.
     ///
-    /// Deviation D22 (srt-rs vs libsrt): libsrt's `pktRecvUniqueTotal` counts a
-    /// *first-arriving* packet as unique even when that first copy was itself a
-    /// retransmission. srt-rs instead counts any retransmitted copy in
-    /// [rx_retransmit_data](#rx_retransmit_data), so a packet whose first arrival
-    /// was a retransmission lands there rather than here. The two gauges still
-    /// partition received first-copies, so `rx_unique_data + rx_retransmit_data`
-    /// (the quantity the conservation oracle checks) is unaffected; only the
-    /// split between the two differs from libsrt.
+    /// Matches libsrt's `pktRecvUniqueTotal` semantics (D22 fixed): counted on
+    /// every first successful admission into the receive buffer, whether the
+    /// carrying datagram was original or retransmitted (libsrt
+    /// srtcore/core.cpp:11163, gated on `adding_successful`). A recovered
+    /// first-copy therefore counts here *and* in
+    /// [rx_retransmit_data](#rx_retransmit_data) — the two categories overlap.
     ///
     /// This statistic doesn't count
     ///
@@ -129,6 +127,13 @@ pub struct SocketStatistics {
     pub tx_retransmit_data: u64, // pktRetransTotal
 
     /// The total number of retransmitted packets registered at the receiver side.
+    ///
+    /// Counted for every arriving DATA packet carrying the wire retransmission
+    /// flag (the R-bit), *before* any admission outcome — novel first-copies
+    /// and discarded duplicates alike, matching libsrt's `pktRcvRetransTotal`
+    /// (srtcore/core.cpp:11270, registered at `processData` entry). A
+    /// recovered first-copy therefore counts both here and in
+    /// [rx_unique_data](#rx_unique_data).
     ///
     /// This statistic is not interchangeable with the sender [tx_retransmit_data](#tx_retransmit_data)
     /// statistic.
@@ -195,8 +200,8 @@ pub struct SocketStatistics {
     /// [rx_belated_data](#rx_belated_data) instead, and packets that were
     /// received but discarded undelivered (e.g. fragments of an incomplete
     /// message) are in [rx_unique_data](#rx_unique_data), not here — so
-    /// `rx_unique_data + rx_retransmit_data + rx_dropped_data` never exceeds
-    /// the peer's `tx_unique_data` (libsrt identity V-4).
+    /// `rx_unique_data + rx_dropped_data` never exceeds the peer's
+    /// `tx_unique_data` (libsrt identity V-4).
     //
     // TODO: Should we provide these configuration options?
     // Packets may be dropped conditionally when both `SRTO_TSBPDMODE` and `SRTO_TLPKTDROP` socket options are enabled, refer to [SRT API Socket Options](API-socket-options.md).

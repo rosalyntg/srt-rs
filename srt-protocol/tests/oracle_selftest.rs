@@ -171,8 +171,7 @@ fn matching_stats(count: u32) -> (SocketStatistics, SocketStatistics) {
     receiver.rx_all_packets = u64::from(count) + 1;
     receiver.rx_data = u64::from(count);
     // every original was admitted exactly once and delivered: the CON-5
-    // cross-side law balances (rx_unique + rx_retransmit + rx_dropped ==
-    // tx_unique)
+    // cross-side law balances (rx_unique + rx_dropped == tx_unique)
     receiver.rx_unique_data = u64::from(count);
     (sender, receiver)
 }
@@ -419,6 +418,23 @@ fn cross_side_overcount_fires_con_5() {
     receiver.rx_dropped_data += 1; // delivered 5 AND dropped 1 of 5 sent
     let report = oracle.finish(now, &sender, &receiver);
     assert!(hard_clauses(&report).contains(&Clause::Con5), "{report:?}");
+}
+
+/// With D22 fixed, `rx_retransmit_data` is an R-bit arrival count that
+/// OVERLAPS `rx_unique_data` (a recovered first-copy is in both), so it no
+/// longer participates in the CON-5 law: a run where every admission also
+/// arrived retransmitted-flagged is balanced, not an overcount.
+#[test]
+fn retransmit_overlap_does_not_fire_con_5() {
+    let start = Instant::now();
+    let (oracle, now) = compliant_run(start, 5, lossy());
+    let (sender, mut receiver) = matching_stats(5);
+    receiver.rx_retransmit_data = 5; // all five first-copies were recoveries
+    let report = oracle.finish(now, &sender, &receiver);
+    assert!(
+        !hard_clauses(&report).contains(&Clause::Con5),
+        "overlapping retransmit arrivals are not an overcount: {report:?}"
+    );
 }
 
 /// A shortfall on the receiver side is legitimate (in-flight tail, unheard

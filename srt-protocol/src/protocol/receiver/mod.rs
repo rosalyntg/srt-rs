@@ -126,6 +126,13 @@ impl<'a> ReceiverContext<'a> {
         self.stats.rx_data += 1;
         self.stats.rx_bytes += bytes;
 
+        // every arriving retransmitted-flagged packet counts, novel or
+        // duplicate, before any admission outcome — libsrt registers
+        // pktRcvRetransTotal at processData entry (core.cpp:11270)
+        if data.retransmitted {
+            self.stats.rx_retransmit_data += 1;
+        }
+
         // A stale retransmission of data we already hold may be encrypted with
         // a since-retired key (deviation D21); don't decrypt it — the ARQ will
         // recognize the sequence number as a duplicate or too-late copy and
@@ -148,12 +155,12 @@ impl<'a> ReceiverContext<'a> {
 
         match data {
             Ok(action) => {
-                if action.is_recovered() {
-                    self.stats.rx_retransmit_data += 1;
-                } else {
-                    self.stats.rx_unique_data += 1;
-                    self.stats.rx_unique_bytes += bytes;
-                }
+                // unique means "first arrived": every first successful
+                // admission counts, whether the carrying datagram was original
+                // or a retransmission — libsrt counts pktRecvUniqueTotal on
+                // successful buffer insertion (core.cpp:11163)
+                self.stats.rx_unique_data += 1;
+                self.stats.rx_unique_bytes += bytes;
 
                 use DataPacketAction::*;
                 match action {
