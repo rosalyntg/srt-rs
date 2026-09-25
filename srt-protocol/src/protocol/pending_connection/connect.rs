@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::{
-    hsv5::{start_hsv5_initiation, StartedInitiator},
+    hsv5::{resolve_advertised_key_size, start_hsv5_initiation, StartedInitiator},
     ConnectError, ConnectionReject, ConnectionResult,
 };
 
@@ -97,9 +97,13 @@ impl Connect {
         now: Instant,
     ) -> ConnectionResult {
         match (info.shake_type, &info.info, from) {
-            (ShakeType::Induction, HandshakeVsInfo::V5 { .. }, from) if from == self.remote => {
-                let (hsv5, cm) =
-                    start_hsv5_initiation(self.init_settings.clone(), self.streamid.clone(), now);
+            (ShakeType::Induction, HandshakeVsInfo::V5(hs), from) if from == self.remote => {
+                // the listener advertises its PBKEYLEN here; adopt it before
+                // generating the key material sent with the conclusion
+                let mut init_settings = self.init_settings.clone();
+                resolve_advertised_key_size(&mut init_settings, hs.key_size);
+
+                let (hsv5, cm) = start_hsv5_initiation(init_settings, self.streamid.clone(), now);
 
                 // send back a packet with the same syn cookie
                 let packet = Packet::Control(ControlPacket {

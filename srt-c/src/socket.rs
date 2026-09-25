@@ -199,6 +199,19 @@ impl SocketData {
                             .unwrap_or(KeySize::Unspecified),
                     })
                 }
+                SRTO_PBKEYLEN => {
+                    let len: u16 = extract_int(optval, optlen)?
+                        .try_into()
+                        .map_err(|_| SRT_EINVPARAM)?;
+                    let key_size = KeySize::try_from(len).map_err(|_| SRT_EINVPARAM)?;
+                    if let Some(params) = params {
+                        params.key_size = key_size;
+                    } else {
+                        // a key size without a passphrase keys nothing; libsrt
+                        // likewise just records it
+                        warn!("SRTO_PBKEYLEN set before SRTO_PASSPHRASE, ignoring");
+                    }
+                }
                 SRTO_RCVLATENCY => {
                     warn!("Unimplemented! This would require a hook where there currently is none!")
                 }
@@ -249,6 +262,13 @@ impl SocketData {
                 } else {
                     o.encryption.passphrase = Some(pwd.try_into().map_err(|_| SRT_EINVPARAM)?);
                 }
+            }
+            (SRTO_PBKEYLEN, (_, Some(o))) => {
+                // 0 (the default) means "not advertised, adopt the peer's"
+                let len: u16 = extract_int(optval, optlen)?
+                    .try_into()
+                    .map_err(|_| SRT_EINVPARAM)?;
+                o.encryption.key_size = KeySize::try_from(len).map_err(|_| SRT_EINVPARAM)?;
             }
             (SRTO_RCVLATENCY, (_, Some(o))) => {
                 o.receiver.latency = Duration::from_millis(
@@ -356,6 +376,16 @@ impl SocketData {
                 (SRTO_RETRANSMITALGO, _, _, Some(cs)) => {
                     Int(if cs.intensive_retransmission { 0 } else { 1 })
                 }
+                // 0 until negotiation resolves it, then the agreed key length —
+                // the reference implementation reports it the same way
+                (SRTO_PBKEYLEN, _, Some(opts), _) => {
+                    Int(c_int::from(opts.encryption.key_size.as_raw()))
+                }
+                (SRTO_PBKEYLEN, _, _, Some(cs)) => Int(cs
+                    .cipher
+                    .as_ref()
+                    .map(|c| c_int::from(c.key_settings.key_size.as_raw()))
+                    .unwrap_or(0)),
                 (SRTO_PEERLATENCY, _, Some(opts), _) => {
                     Int(opts.sender.peer_latency.as_millis() as c_int)
                 }

@@ -173,7 +173,23 @@ impl Listen {
                     control_type: ControlTypes::Handshake(HandshakeControlInfo {
                         syn_cookie: cookie,
                         socket_id: self.init_settings.local_sockid,
-                        info: HandshakeVsInfo::V5(HsV5Info::default()),
+                        // advertise this listener's PBKEYLEN: the caller adopts
+                        // it before generating the key material it sends with
+                        // the conclusion (libsrt core.cpp:12088), which is the
+                        // only way a listener's key length can take effect —
+                        // the conclusion itself is answered with whatever key
+                        // length the caller's key material carries. A listener
+                        // keying from access control has no key settings yet
+                        // and so advertises nothing.
+                        info: HandshakeVsInfo::V5(HsV5Info {
+                            key_size: self
+                                .init_settings
+                                .key_settings
+                                .as_ref()
+                                .map(|ks| ks.key_size)
+                                .unwrap_or(KeySize::Unspecified),
+                            ..HsV5Info::default()
+                        }),
                         ..shake
                     }),
                 });

@@ -571,7 +571,15 @@ impl ControlTypes {
                                 warn!("HSv5 induction response did not have SRT_MAGIC_CODE, which is suspicious")
                             }
 
-                            HandshakeVsInfo::V5(HsV5Info::default())
+                            // an induction response carries no extensions, but
+                            // its type field still advertises the responder's
+                            // PBKEYLEN, which the initiator adopts before
+                            // generating key material (see
+                            // `resolve_advertised_key_size`)
+                            HandshakeVsInfo::V5(HsV5Info {
+                                key_size: crypto_size,
+                                ..HsV5Info::default()
+                            })
                         } else {
                             // if this is not induction, this is the extension flags
                             let extensions = match ExtFlags::from_bits(type_ext_socket_type) {
@@ -1470,6 +1478,30 @@ mod test {
                     ext_km: None,
                     ext_group: None,
                     sid: None,
+                }),
+            }),
+        });
+    }
+
+    #[test]
+    fn induction_response_advertises_key_size() {
+        // a listener advertises its PBKEYLEN in the induction response's type
+        // field (libsrt core.cpp:12088); the caller adopts it before generating
+        // key material, so this field must survive the round trip
+        ser_des_test(ControlPacket {
+            timestamp: TimeStamp::from_micros(0),
+            dest_sockid: SocketId(0),
+            control_type: ControlTypes::Handshake(HandshakeControlInfo {
+                init_seq_num: SeqNumber::new_truncate(1_827_131),
+                max_packet_size: PacketSize(1500),
+                max_flow_size: PacketCount(25600),
+                shake_type: ShakeType::Induction,
+                socket_id: SocketId(1231),
+                syn_cookie: 5678,
+                peer_addr: "127.0.0.1".parse().unwrap(),
+                info: HandshakeVsInfo::V5(HsV5Info {
+                    key_size: KeySize::AES256,
+                    ..HsV5Info::default()
                 }),
             }),
         });

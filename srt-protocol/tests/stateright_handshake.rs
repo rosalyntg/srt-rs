@@ -171,6 +171,10 @@ enum CryptoCfg {
     Mismatch,
     /// Caller keyed, listener unkeyed, both sides AllowAsymmetric.
     AsymmetricCaller,
+    /// Same passphrase, different PBKEYLEN: caller explicitly AES-256, listener
+    /// left at the default (`Unspecified`, i.e. PBKEYLEN=0). Must connect, and
+    /// both sides must resolve to the caller's 256-bit key.
+    MixedKeySize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -301,8 +305,12 @@ struct HandshakeModel {
 }
 
 fn key(passphrase: &str) -> Option<KeySettings> {
+    key_sized(passphrase, KeySize::AES128)
+}
+
+fn key_sized(passphrase: &str, key_size: KeySize) -> Option<KeySettings> {
     Some(KeySettings {
-        key_size: KeySize::AES128,
+        key_size,
         passphrase: passphrase.into(),
     })
 }
@@ -319,6 +327,14 @@ fn init_settings(side: Side, crypto: CryptoCfg, start: Instant) -> ConnInitSetti
             (key("caller only"), KeyNegotiation::AllowAsymmetric)
         }
         (CryptoCfg::AsymmetricCaller, Side::B) => (None, KeyNegotiation::AllowAsymmetric),
+        (CryptoCfg::MixedKeySize, Side::A) => (
+            key_sized("correct horse", KeySize::AES256),
+            KeyNegotiation::EnforceSymmetric,
+        ),
+        (CryptoCfg::MixedKeySize, Side::B) => (
+            key_sized("correct horse", KeySize::Unspecified),
+            KeyNegotiation::EnforceSymmetric,
+        ),
     };
     // deliberately different latencies per side so the crossed-max
     // negotiation is non-trivial: expect send/recv = (200ms, 150ms) on A and
@@ -393,9 +409,23 @@ fn check_agreement(
     if a.too_late_packet_drop != b.too_late_packet_drop {
         problems.push("effective TLPKTDROP disagreement".into());
     }
+    // PBKEYLEN negotiation: whatever each side configured, two keyed sides must
+    // end up with the same key length — they share one set of stream keys
+    if let (Some(a_cipher), Some(b_cipher)) = (&a.cipher, &b.cipher) {
+        let (a_len, b_len) = (
+            a_cipher.key_settings.key_size,
+            b_cipher.key_settings.key_size,
+        );
+        if a_len != b_len {
+            problems.push(format!("key size disagreement: a={a_len:?} b={b_len:?}"));
+        } else if crypto == CryptoCfg::MixedKeySize && a_len != KeySize::AES256 {
+            // the explicitly-set side's length must win over the default
+            problems.push(format!("expected the caller's AES256, resolved {a_len:?}"));
+        }
+    }
     let parity_ok = match crypto {
         CryptoCfg::Plain => a.cipher.is_none() && b.cipher.is_none(),
-        CryptoCfg::Both => a.cipher.is_some() && b.cipher.is_some(),
+        CryptoCfg::Both | CryptoCfg::MixedKeySize => a.cipher.is_some() && b.cipher.is_some(),
         CryptoCfg::AsymmetricCaller => a.cipher.is_some() && b.cipher.is_none(),
         CryptoCfg::Mismatch => unreachable!(),
     };
@@ -887,6 +917,19 @@ fn caller_listener_asymmetric_connects_and_agrees() {
     let result = run(
         fast_liveness(Mode::CallerListener, CryptoCfg::AsymmetricCaller, 300, 0),
         "caller/listener asymmetric, 0 drops, 300ms, liveness",
+    );
+    assert_clean(&result);
+}
+
+/// PBKEYLEN negotiation: caller at an explicit AES-256, listener at the
+/// default PBKEYLEN=0. Every interleaving connects and both sides resolve to
+/// the same 256-bit key — the configuration that used to be rejected outright
+/// as a key-size mismatch.
+#[test]
+fn caller_listener_mixed_key_size_connects_and_agrees() {
+    let result = run(
+        fast_liveness(Mode::CallerListener, CryptoCfg::MixedKeySize, 250, 0),
+        "caller/listener mixed PBKEYLEN, 0 drops, 250ms, liveness",
     );
     assert_clean(&result);
 }

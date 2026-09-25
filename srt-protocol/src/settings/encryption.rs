@@ -118,7 +118,12 @@ impl CipherSettings {
         let mut refresh_seed = [0u8; 32];
         rng.fill_bytes(&mut refresh_seed);
         Self {
-            key_settings: key_settings.clone(),
+            // the generated keys have a concrete length, so the settings carry
+            // the effective one (PBKEYLEN=0 means 16) rather than "unspecified"
+            key_settings: KeySettings {
+                key_size: key_settings.key_size.resolved(),
+                passphrase: key_settings.passphrase.clone(),
+            },
             key_refresh: km_refresh.clone(),
             stream_keys: StreamEncryptionKeys::new_random(key_settings.key_size, cipher, rng),
             refresh_seed,
@@ -133,9 +138,16 @@ impl CipherSettings {
     ) -> Result<Self, KeyMaterialError> {
         let mut refresh_seed = [0u8; 32];
         rng.fill_bytes(&mut refresh_seed);
+        let stream_keys = StreamEncryptionKeys::unwrap_from(key_settings, key_material)?;
         Ok(Self {
-            stream_keys: StreamEncryptionKeys::unwrap_from(key_settings, key_material)?,
-            key_settings: key_settings.clone(),
+            // PBKEYLEN negotiation: adopt the peer's key length, so that
+            // refreshed keys — and the key encryption key used to wrap them —
+            // keep matching the peer's (libsrt crypto.cpp:220)
+            key_settings: KeySettings {
+                key_size: stream_keys.key_size(),
+                passphrase: key_settings.passphrase.clone(),
+            },
+            stream_keys,
             key_refresh: km_refresh.clone(),
             refresh_seed,
         })

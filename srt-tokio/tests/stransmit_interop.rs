@@ -448,6 +448,126 @@ async fn stransmit_encrypt_rekey() -> Result<(), Error> {
     Ok(())
 }
 
+// PBKEYLEN negotiation against the reference implementation. PBKEYLEN=0 means
+// "not advertised, adopt the peer's", so these three configurations must all
+// come up keyed with the same AES-256 key, each exercising a different half of
+// the negotiation.
+
+/// srt-rs caller at the default PBKEYLEN=0, libsrt listener at an explicit 32:
+/// our caller must adopt 32 from the induction response before keying.
+#[tokio::test]
+async fn stransmit_encrypt_adopts_listener_pbkeylen() -> Result<(), Error> {
+    let _ = pretty_env_logger::try_init();
+
+    const PACKETS: u32 = 1_000;
+
+    let mut child = allow_not_found!(Command::new("srt-live-transmit")
+        .arg("udp://:2679")
+        .arg("srt://:2680?passphrase=password123&pbkeylen=32")
+        .arg("-a:no")
+        .arg("-loglevel:debug")
+        .spawn());
+
+    let recvr_fut = async move {
+        let recv = SrtSocket::builder()
+            .encryption(0, "password123")
+            .call("127.0.0.1:2680", None)
+            .await
+            .unwrap();
+
+        try_join(
+            receiver(PACKETS, recv.map(|f| f.unwrap().1)),
+            udp_sender(PACKETS, 2679),
+        )
+        .await
+        .unwrap();
+    };
+
+    recvr_fut.await;
+    child.wait().unwrap();
+
+    Ok(())
+}
+
+/// srt-rs caller at an explicit 32, libsrt listener at the default: the
+/// reference responder adopts the key length from our key material.
+#[tokio::test]
+async fn stransmit_encrypt_listener_adopts_our_pbkeylen() -> Result<(), Error> {
+    let _ = pretty_env_logger::try_init();
+
+    const PACKETS: u32 = 1_000;
+
+    let mut child = allow_not_found!(Command::new("srt-live-transmit")
+        .arg("udp://:2681")
+        .arg("srt://:2682?passphrase=password123")
+        .arg("-a:no")
+        .arg("-loglevel:debug")
+        .spawn());
+
+    let recvr_fut = async move {
+        let recv = SrtSocket::builder()
+            .encryption(32, "password123")
+            .call("127.0.0.1:2682", None)
+            .await
+            .unwrap();
+
+        try_join(
+            receiver(PACKETS, recv.map(|f| f.unwrap().1)),
+            udp_sender(PACKETS, 2681),
+        )
+        .await
+        .unwrap();
+    };
+
+    recvr_fut.await;
+    child.wait().unwrap();
+
+    Ok(())
+}
+
+/// srt-rs listener at an explicit 32, libsrt caller at the default: the
+/// reference caller adopts the key length we advertise in the induction
+/// response, and our responder then adopts it back out of its key material.
+#[tokio::test]
+async fn stransmit_decrypt_caller_adopts_our_pbkeylen() -> Result<(), Error> {
+    let _ = pretty_env_logger::try_init();
+
+    const PACKETS: u32 = 1_000;
+
+    let sender_fut = async move {
+        let mut snd = SrtSocket::builder()
+            .encryption(32, "password123")
+            .listen_on(2913)
+            .await
+            .unwrap();
+
+        snd.send_all(
+            &mut counting_stream(PACKETS, Duration::from_millis(1))
+                .map(|b| Ok((Instant::now(), b))),
+        )
+        .await
+        .unwrap();
+        info!("Send finished!");
+        snd.close().await.unwrap();
+        info!("Closed!");
+    };
+
+    let mut child = allow_not_found!(Command::new("srt-live-transmit")
+        .arg("srt://127.0.0.1:2913?passphrase=password123")
+        .arg("udp://127.0.0.1:2914")
+        .arg("-a:no")
+        .arg("-loglevel:debug")
+        .spawn());
+
+    join!(sender_fut, async {
+        udp_recvr(PACKETS, 2914).await.unwrap()
+    });
+    info!("Futures finished!");
+    child.wait().unwrap();
+
+    Ok(())
+}
+
 // reported by @ian-spoonradio
 #[tokio::test]
 #[cfg(not(target_os = "windows"))]
