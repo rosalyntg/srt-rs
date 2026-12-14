@@ -77,6 +77,17 @@ fn main() {
     let mut path = PathBuf::from(env::var("OUT_DIR").unwrap());
     while path.file_name().and_then(|name| name.to_str()) != Some("build") && path.pop() {}
     path.pop();
+    // srt-c is a build-dependency here, which does not cause its cdylib to be
+    // uplifted into <target>/<profile>; `cargo build -p srt-c` does. Say so
+    // here rather than leaving a bare "unable to find library -lsrt_c".
+    if !["so", "dylib", "a", "lib"].iter().any(|ext| {
+        path.join(format!("libsrt_c.{ext}")).exists() || path.join(format!("srt_c.{ext}")).exists()
+    }) {
+        println!(
+            "cargo:warning=no srt_c library in {} — run `cargo build -p srt-c` first",
+            path.display()
+        );
+    }
     println!("cargo:rustc-link-search={}", path.display());
     println!("cargo:rustc-link-lib=srt_c");
 }
