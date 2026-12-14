@@ -29,6 +29,18 @@ use tokio_util::{codec::BytesCodec, udp::UdpFramed};
 
 use srt_tokio::SrtSocket;
 
+/// Skip a libsrt-linking test when the library is not installed, the same way
+/// `allow_not_found!` skips when `srt-live-transmit` is missing. Without this
+/// the `LIBSRT` lazy_static panics and poisons every other test that touches it.
+macro_rules! require_libsrt {
+    () => {
+        if open_libsrt().is_none() {
+            log::error!("libsrt not available, skipping");
+            return Ok(());
+        }
+    };
+}
+
 macro_rules! allow_not_found {
     ($x:expr) => {
         match $x {
@@ -572,6 +584,7 @@ async fn stransmit_decrypt_caller_adopts_our_pbkeylen() -> Result<(), Error> {
 #[tokio::test]
 #[cfg(not(target_os = "windows"))]
 async fn test_c_client_interop() -> Result<(), Error> {
+    require_libsrt!();
     let _ = pretty_env_logger::try_init();
 
     let srt_rs_side = async move {
@@ -602,6 +615,7 @@ async fn test_c_client_interop() -> Result<(), Error> {
 #[tokio::test]
 #[cfg(not(target_os = "windows"))]
 async fn bidirectional_interop() -> Result<(), Error> {
+    require_libsrt!();
     #[cfg(target_os = "macos")]
     if Instant::now().elapsed() < Duration::MAX {
         return Ok(());
@@ -639,6 +653,7 @@ async fn bidirectional_interop() -> Result<(), Error> {
 #[tokio::test]
 #[cfg(not(target_os = "windows"))]
 async fn bidirectional_interop_encrypt_rekey() -> Result<(), Error> {
+    require_libsrt!();
     use tokio::time::sleep;
 
     #[cfg(target_os = "macos")]
@@ -783,7 +798,13 @@ fn make_sockaddr(port: u16) -> sockaddr {
 
 fn open_libsrt() -> Option<Library> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    let possible_names = ["libsrt-gnutls.so.1.4", "libsrt.so", "libsrt.so.1"];
+    let possible_names = [
+        "libsrt.so",
+        "libsrt.so.1",
+        "libsrt.so.1.5",
+        "libsrt-gnutls.so.1.4",
+        "libsrt-gnutls.so.1.5",
+    ];
 
     #[cfg(target_os = "windows")]
     let possible_names = ["srt.dll"];
