@@ -101,6 +101,7 @@ impl SrtSocket {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)] // the split halves are opaque impl Trait pairs
     pub fn split_mut(
         &mut self,
     ) -> (

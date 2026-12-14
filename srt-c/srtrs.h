@@ -425,7 +425,7 @@ int srt_recv(SRTSOCKET sock, char *buf, int len);
 
 int srt_recvmsg(SRTSOCKET sock, char *buf, int len);
 
-int srt_bstats(SRTSOCKET _sock, struct SRT_TRACEBSTATS *_perf, int _clear);
+int srt_bstats(SRTSOCKET sock, struct SRT_TRACEBSTATS *perf, int _clear);
 
 SRTSOCKET srt_create_socket(void);
 

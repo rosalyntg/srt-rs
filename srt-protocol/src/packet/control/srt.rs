@@ -279,7 +279,7 @@ fn le_bytes_to_string(le_bytes: &mut impl Buf) -> Result<String, PacketParseErro
         return Ok(String::new());
     }
 
-    if le_bytes.remaining() % 4 != 0 {
+    if !le_bytes.remaining().is_multiple_of(4) {
         return Err(PacketParseError::NotEnoughData);
     }
 
@@ -307,6 +307,8 @@ fn le_bytes_to_string(le_bytes: &mut impl Buf) -> Result<String, PacketParseErro
     String::from_utf8(str_bytes).map_err(|e| PacketParseError::StreamTypeNotUtf8(e.utf8_error()))
 }
 
+// `as_chunks` would be tidier but raises the minimum supported Rust version
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn string_to_le_bytes(str: &str, into: &mut impl BufMut) {
     let mut chunks = str.as_bytes().chunks_exact(4);
 
@@ -444,10 +446,10 @@ impl SrtControlPacket {
             KeyRefreshRequest(ref k) | KeyRefreshResponse(ref k) => {
                 4 + k.salt.len() as u16 / 4 + k.wrapped_keys.len() as u16 / 4
             }
-            Congestion(str) | StreamId(str) => ((str.len() + 3) / 4) as u16, // round up to nearest multiple of 4
+            Congestion(str) | StreamId(str) => str.len().div_ceil(4) as u16, // round up to nearest multiple of 4
             // 1 32-bit word packed with type, flags, and weight
             Group { .. } => 1,
-            Filter(filter) => ((format!("{filter}").len() + 3) / 4) as u16, // TODO: not optimial performace, but probably okay
+            Filter(filter) => format!("{filter}").len().div_ceil(4) as u16, // TODO: not optimial performace, but probably okay
             Reject => 0,
         }
     }

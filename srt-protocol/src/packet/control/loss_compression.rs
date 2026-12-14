@@ -119,17 +119,13 @@ impl<I: Iterator<Item = u32>> Iterator for DecompressLossList<I> {
                 if next & (1 << 31) != 0 {
                     // set the first bit to zero
                     let start = SeqNumber::new_truncate(next);
-                    match self.iterator.next() {
-                        // only start a loop for a (circularly) forward range;
-                        // a malformed range is treated as its start alone
-                        Some(end) => {
-                            let end = SeqNumber::new_truncate(end);
-                            if end > start {
-                                self.loop_next_end = Some((start + 1, end));
-                            }
+                    // only start a loop for a (circularly) forward range; a
+                    // malformed or unterminated range is treated as its start alone
+                    if let Some(end) = self.iterator.next() {
+                        let end = SeqNumber::new_truncate(end);
+                        if end > start {
+                            self.loop_next_end = Some((start + 1, end));
                         }
-                        // an unterminated range is treated as its start alone
-                        None => {}
                     }
 
                     Some(start)
