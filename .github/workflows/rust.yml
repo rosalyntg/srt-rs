@@ -62,8 +62,11 @@ jobs:
       run: cargo build ${{ matrix.extra_flags }} --tests --examples --verbose
     - name: Run tests
       run: cargo test ${{ matrix.extra_flags }} --verbose
+    # `cargo build --tests` does not uplift srt-c's cdylib into
+    # target/<profile>, and that is what the C++ tests link against (-lsrt_c),
+    # so build the library targets explicitly first.
     - name: Run C++ unit tests (linux only)
-      run: cd srt-c-unittests && cargo test
+      run: cargo build -p srt-c && cd srt-c-unittests && cargo test
       if: matrix.os == 'ubuntu'
       
   clippy:
@@ -117,7 +120,9 @@ jobs:
     - name: Generate reports
       run: RUSTFLAGS="-C instrument-coverage" LLVM_PROFILE_FILE="srt.%p.profraw" cargo test --features=log_disable
     - name: Generate reports from C++ unit tests
-      run: cd srt-c-unittests && RUSTFLAGS="-C instrument-coverage" LLVM_PROFILE_FILE="srt.%p.profraw" cargo run
+      run: |
+        RUSTFLAGS="-C instrument-coverage" cargo build -p srt-c
+        cd srt-c-unittests && RUSTFLAGS="-C instrument-coverage" LLVM_PROFILE_FILE="srt.%p.profraw" cargo run
     - name: Delete invalid profdata files
       run: set -x; for p in $(find . -name "*.profraw"); do $(find $(rustc --print sysroot) -name llvm-profdata) show $p > /dev/null || rm $p; done
     - name: Run grcov
