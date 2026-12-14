@@ -91,8 +91,8 @@ pub struct SocketStatistics {
     ///
     /// A packet is considered lost in two cases:
     /// 1. Sender receives a loss report (NAK) from a receiver.
-    /// 2. Sender initiates retransmission after not receiving an ACK packet for a certain timeout.
-    /// Refer to `FASTREXMIT` and `LATEREXMIT` algorithms.
+    /// 2. Sender initiates retransmission after not receiving an ACK packet for a certain
+    ///    timeout. Refer to `FASTREXMIT` and `LATEREXMIT` algorithms.
     ///
     /// Counts packets, each once: periodic NAKs re-reporting a loss already on
     /// the sender's loss list do not count again.

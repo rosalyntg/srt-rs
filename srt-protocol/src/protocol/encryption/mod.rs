@@ -170,7 +170,7 @@ impl EncryptionState {
             // compatible: KM refresh simply happens later, and KMREQ is
             // idempotent. Fail-safe: defer while the ACK front is unknown.
             if let Some(retiring) = self.retiring_before {
-                if self.acked_front.map_or(true, |front| front < retiring) {
+                if self.acked_front.is_none_or(|front| front < retiring) {
                     return;
                 }
             }

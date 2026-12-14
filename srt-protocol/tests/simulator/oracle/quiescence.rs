@@ -11,8 +11,6 @@
 //! ~1s of send silence — draft §3.2.3; srt-rs src/protocol/output/mod.rs), not
 //! wire silence.
 
-use std::time::Duration;
-
 use super::{
     events::Side,
     ledger::Ledger,

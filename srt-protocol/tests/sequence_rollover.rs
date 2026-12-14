@@ -44,7 +44,7 @@ fn sequence_rollover_lossless() {
     // and forbids every drop, so reorder-induced spurious NAK/retransmit/drop
     // must not occur — a genuinely fault-free stream across the wrap
     let mut simulation = RandomLossSimulation {
-        rng: StdRng::seed_from_u64(0xADD_0D),
+        rng: StdRng::seed_from_u64(0x00AD_D00D),
         delay_dist: Normal::new(20e-3, 0.0).unwrap(),
         drop_dist: Bernoulli::new(0.0).unwrap(),
     };
@@ -93,8 +93,8 @@ fn sequence_rollover_lossless() {
 fn sequence_rollover_lossy() {
     // a few pinned seeds plus randoms; the envelope must hold across the wrap
     // under loss heavy enough to force retransmission and sender DropRequests
-    do_lossy_rollover(0x5EED_1, 1_000);
-    do_lossy_rollover(0x5EED_2, 1_000);
+    do_lossy_rollover(0x5EED_0001, 1_000);
+    do_lossy_rollover(0x5EED_0002, 1_000);
     for _ in 0..8 {
         do_lossy_rollover(rand::random(), 1_000);
     }

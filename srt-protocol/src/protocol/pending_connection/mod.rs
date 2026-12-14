@@ -1,3 +1,8 @@
+// `ConnectError` carries whole packets for diagnostics, which makes every
+// handshake Result large. Boxing it would churn every caller for no runtime
+// benefit on a path that runs a handful of times per connection.
+#![allow(clippy::result_large_err)]
+
 pub mod connect;
 mod hsv5;
 pub mod listen;

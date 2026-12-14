@@ -687,7 +687,7 @@ impl Model for HandshakeModel {
         for (wire, to) in [(&state.wire_to_a, Side::A), (&state.wire_to_b, Side::B)] {
             for (idx, entry) in wire.iter().enumerate() {
                 actions.push(HsAction::Deliver { to, idx });
-                if state.drops_remaining.map_or(true, |left| left > 0) && !drops_quiescent {
+                if state.drops_remaining.is_none_or(|left| left > 0) && !drops_quiescent {
                     actions.push(HsAction::Drop { to, idx });
                 }
                 if self.corrupt_cookie
