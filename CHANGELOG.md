@@ -1,0 +1,88 @@
+# Changelog
+
+All notable changes to this project are documented here. Versions apply to the
+whole workspace: `srt-protocol`, `srt-tokio`, `srt-c`, and `srt-transmit` are
+released together.
+
+## [0.5.0]
+
+A hardening release. Everything wire-visible in it was verified against libsrt
+1.5.7, and the protocol is now exercised by a deterministic simulation harness
+with an executable spec, bounded proofs, and exhaustive model checking of the
+control plane.
+
+Why a minor bump rather than a patch: several defaults and behaviors changed in
+ways an application can observe, even though no public API was removed.
+
+### Security
+
+- **AES-GCM authentication bypass.** An unencrypted data packet arriving on a
+  GCM session was accepted without authentication. It is now rejected.
+- **Denial of service via NAK.** A single 16-byte, parse-valid NAK could make
+  loss handling walk roughly 10⁹ sequence numbers — 68.8 seconds of CPU per
+  packet, measured. Hostile ranges are clipped to the live send window (0.01s).
+- **Remotely reachable panics removed.** A corrupted key-flags byte panicked
+  during AES key unwrap; a wrap-crossing `DropRequest` panicked while indexing
+  the receive buffer; retransmission-timeout arithmetic overflowed on hostile
+  wire RTT. These now reject or saturate.
+- **Key material validation.** Mid-session salt or cipher changes are rejected
+  (the salt's nonce base is covered by no integrity check), empty key-flag
+  messages are rejected, and key retirement is paced so that a deep
+  retransmission tail can never outlive the key it was encrypted with.
+
+### Fixed
+
+- `SeqNumber::saturating_sub` did raw subtraction instead of modular, so
+  wrap-crossing drop requests mis-indexed the receive buffer.
+- `Sub<TimeSpan> for Instant` added instead of subtracting.
+- `TimeBase` never re-anchored on a link with sustained jitter, degrading TSBPD
+  after roughly 36 minutes of uptime.
+- `TimeSpan::MIN / -1` overflowed; all `TimeSpan` arithmetic now saturates.
+- `From<Duration> for TimeSpan` panicked above 35.8 minutes.
+- A queued Shutdown could be discarded by the receive-drain close, and again by
+  a simultaneous bidirectional close.
+- A lost rejection left the caller retransmitting into silence until its connect
+  timeout; retransmitted conclusions are now re-rejected.
+- `too_late_packet_drop = false` was a permanent stall; it is now quasi-reliable.
+- Receive statistics double-counted drops, counted ranges where they should
+  count packets, and inverted `rx_ack2_errors`.
+
+### Added
+
+- **AES-GCM** (`SRTO_CRYPTOMODE`), interop-verified against libsrt.
+- **`SRTO_ENFORCEDENCRYPTION`** and capability-flag negotiation.
+- **`SRTO_RETRANSMITALGO`**: the efficient algorithm is now implemented rather
+  than parsed and ignored.
+- **`SRTO_SNDDROPDELAY`**: honored rather than ignored.
+- **`SRTO_PBKEYLEN` negotiation.** `0` means "do not advertise, adopt the peer's
+  key length" — it is no longer a local alias for 16. An AES-256 caller reaching
+  a listener left at the default used to be rejected outright.
+- **Statistics**: headline gauges populated and `srt_bstats` implemented in
+  `srt-c`; receive counters now classify novelty the way libsrt does.
+- `SRTO_PBKEYLEN` getter and setter in `srt-c`.
+
+### Changed
+
+- `kmpreannounce` now defaults to 2¹⁵ packets (≥ the default flow control
+  window), so a retired key outlives every in-flight retransmission.
+- `peer_idle_timeout` below roughly 4.8 seconds was silently ineffective; the
+  floor is now explicit.
+- Connection setup takes an injected RNG, cookie secret, and clock anchor, so an
+  entire session replays deterministically from a seed.
+- SYN cookies are keyed with SipHash-1-3 rather than a prefixed `DefaultHasher`.
+
+### Verification
+
+- A deterministic simulation harness with loss, delay, duplication, corruption,
+  and correlated-burst fault models, checked against an **envelope oracle** —
+  the allowed-behavior specification written as rustdoc directly on the
+  assertions that enforce it, across six clause families. Its
+  known-deviations table is empty as of this release.
+- **Kani**: 10 bounded-proof harnesses over the arithmetic kernel (circular
+  ordering lawfulness, saturating time and sequence arithmetic, NAK window
+  clipping), run in CI.
+- **stateright**: exhaustive model checking of the real caller, listener,
+  rendezvous, and close state machines — the production types are the model —
+  including the first deterministic rendezvous coverage in the project.
+- **Fuzzing** in CI, plus property tests and libsrt interop tests for every
+  wire-visible change.
