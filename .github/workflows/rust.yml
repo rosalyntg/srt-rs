@@ -42,10 +42,22 @@ jobs:
       run: sudo apt-get install srt-tools libgtest-dev
       if: matrix.os == 'ubuntu'
     - name: install srt (macos)
-      run: |
-        brew update && brew install srt
-        export LIBSRT_PATH="$(brew --prefix srt)/lib/libsrt.dylib"
+      run: brew update && brew install srt
       if: matrix.os == 'macos'
+    # The interop tests dlopen libsrt; point them at whatever the package
+    # manager actually installed. `export` in a previous step would not
+    # survive into the test step, so this goes through $GITHUB_ENV.
+    - name: locate libsrt
+      run: |
+        set -x
+        if [ "${{ matrix.os }}" = "macos" ]; then
+          lib="$(brew --prefix srt)/lib/libsrt.dylib"
+        else
+          lib="$(ldconfig -p | awk -F'=> ' '/libsrt\.so/ {print $2; exit}')"
+        fi
+        # a miss is not fatal: the interop tests skip when libsrt is absent
+        if [ -n "$lib" ] && [ -e "$lib" ]; then echo "LIBSRT_PATH=$lib" >> "$GITHUB_ENV"; fi
+      if: matrix.os != 'windows'
     - name: Build
       run: cargo build ${{ matrix.extra_flags }} --tests --examples --verbose
     - name: Run tests
