@@ -8,7 +8,7 @@ license = "Apache-2.0"
 name = "srt-tokio"
 publish = true
 repository = "https://github.com/russelltg/srt-rs"
-version = "0.4.4"
+version = "0.5.0"
 
 [dependencies]
 bytes = "1"
@@ -17,7 +17,7 @@ socket2 = "0.5"
 
 [dependencies.ac-ffmpeg]
 optional = true
-version = "0.18"
+version = "0.19"
 
 [dependencies.futures]
 default-features = false
@@ -29,7 +29,7 @@ default-features = false
 version = "0.4"
 
 [dependencies.srt-protocol]
-version = "0.4.4"
+version = "0.5.0"
 path = "../srt-protocol"
 
 [dependencies.tokio]

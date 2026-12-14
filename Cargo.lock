@@ -4,13 +4,36 @@ version = 4
 
 [[package]]
 name = "ac-ffmpeg"
-version = "0.18.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43d1d77cd9038693a0551d28ccb8bd5c542e54017673bf9af780f7a3ca6da37c"
+checksum = "fd5735fde11540ea2a6e5cc93fea7fe8d8ff0f39f1630cbd21c74155d5ae6710"
 dependencies = [
+ "ac-ffmpeg-build",
+ "ac-ffmpeg-features",
  "cc",
  "lazy_static",
+ "rustc_version",
+]
+
+[[package]]
+name = "ac-ffmpeg-build"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddd4d05f90fca97e6f5960cbca5154985db2b3e91592d874f0f22a8a34f53aa9"
+dependencies = [
+ "cfg-if",
  "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
+name = "ac-ffmpeg-features"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6bdd0b60d57a35283db1b94d786f47857b412195943b38be68a9dbb481adb9c"
+dependencies = [
+ "ac-ffmpeg-build",
+ "cc",
 ]
 
 [[package]]
@@ -1704,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "srt-c"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "bitflags 2.4.2",
  "bytes",
@@ -1732,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "srt-protocol"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1767,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "srt-tokio"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "ac-ffmpeg",
  "anyhow",
@@ -1790,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "srt-transmit"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bus",
@@ -2237,6 +2260,12 @@ name = "valuable"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830b7e5d4d90034032940e4ace0d9a9a057e7a45cd94e6c007832e39edb82f6d"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"
