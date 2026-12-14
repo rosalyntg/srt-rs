@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>  // std::generate; no longer transitively included by libstdc++
 #include <array>
 #include <chrono>
 #include <future>
