@@ -16,6 +16,8 @@ fn main() {
     // ensure link order is correct here, which is tests, gtest, stdlib
     cc::Build::new()
         .cpp(true)
+        // gtest 1.13+ #errors out on anything below C++17
+        .std("c++17")
         .cpp_link_stdlib(None)
         // disable tests that don't pass yet
         .define("TestEnforcedEncryption", "DISABLED_TestEnforcedEncryption")
@@ -65,9 +67,15 @@ fn main() {
         _ => println!("cargo:rustc-link-lib=stdc++"),
     }
 
+    // The srt-c cdylib lands in <target>/<profile>, which used to be exactly
+    // three components above OUT_DIR. Cargo 1.100 added a directory level —
+    // OUT_DIR is now <target>/<profile>/build/<pkg>/<hash>/out rather than
+    // <target>/<profile>/build/<pkg>-<hash>/out — so a fixed number of pops
+    // landed on <target>/<profile>/build and the link failed with
+    // "unable to find library -lsrt_c". Walk up to `build` instead, which is
+    // correct under either layout.
     let mut path = PathBuf::from(env::var("OUT_DIR").unwrap());
-    path.pop();
-    path.pop();
+    while path.file_name().and_then(|name| name.to_str()) != Some("build") && path.pop() {}
     path.pop();
     println!("cargo:rustc-link-search={}", path.display());
     println!("cargo:rustc-link-lib=srt_c");
