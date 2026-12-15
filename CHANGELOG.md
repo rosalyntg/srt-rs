@@ -91,8 +91,11 @@ ways an application can observe, even though no public API was removed.
 - A deterministic simulation harness with loss, delay, duplication, corruption,
   and correlated-burst fault models, checked against an **envelope oracle** —
   the allowed-behavior specification written as rustdoc directly on the
-  assertions that enforce it, across six clause families. Its
-  known-deviations table is empty as of this release.
+  assertions that enforce it, across six clause families. Every *behavioural*
+  deviation in its known-deviations table is fixed; three documented entries
+  remain, all of them inert features or tolerance notes (D6 wakeup
+  granularity after a loss, D17 `in_order_delivery`/`SRTO_LOSSMAXTTL` wired
+  but unused, D20 ten always-zero statistics fields).
 - **Kani**: 10 bounded-proof harnesses over the arithmetic kernel (circular
   ordering lawfulness, saturating time and sequence arithmetic, NAK window
   clipping), run in CI.
