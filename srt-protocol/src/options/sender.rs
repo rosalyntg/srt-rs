@@ -143,7 +143,12 @@ impl Default for Sender {
         Self {
             peer_latency: Duration::from_millis(120),
             drop_delay: SenderDropDelay::Extra(Duration::ZERO),
-            buffer_size: ByteCount(46592),
+            // libsrt defaults both directions to DEF_BUFFER_SIZE = 8192
+            // packets (socketconfig.h); 46592 is the *minimum legal receive
+            // buffer*, which at a 1500-byte segment is ~32 packets — far too
+            // few to keep a latency window in flight, so the sender's own
+            // too-late drop sheds most of any real stream.
+            buffer_size: ByteCount(8192 * 1500),
             bandwidth: Default::default(),
             flow_control_window_size: PacketCount(25600),
             max_payload_size: PacketSize(1316),
@@ -183,6 +188,22 @@ mod tests {
         assert_eq!(
             result.try_validate(),
             Err(FlowControlWindowMin(PacketCount(31)))
+        );
+    }
+    #[test]
+    fn default_send_buffer_matches_the_receive_buffer() {
+        // libsrt defaults both directions to DEF_BUFFER_SIZE = 8192 packets
+        // (socketconfig.h: `iSndBufSize(DEF_BUFFER_SIZE), iRcvBufSize(DEF_BUFFER_SIZE)`).
+        // srt-rs defaulted the sender to 46592 bytes — which is the *minimum
+        // legal receive buffer* (receiver.rs rejects anything smaller), not a
+        // send-buffer size. At the default 1500-byte segment that is ~32
+        // packets, so with any latency worth having the sender can keep only 32
+        // packets in flight and TLPKTDROP sheds the rest: a soak run measured
+        // 1605 of 2000 packets dropped by the sender itself.
+        assert_eq!(
+            Sender::default().buffer_size,
+            Receiver::default().buffer_size,
+            "the send buffer default must not be smaller than the receive buffer's"
         );
     }
 }
