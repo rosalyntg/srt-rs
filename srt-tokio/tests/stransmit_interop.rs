@@ -29,12 +29,34 @@ use tokio_util::{codec::BytesCodec, udp::UdpFramed};
 
 use srt_tokio::SrtSocket;
 
-/// Skip a libsrt-linking test when the library is not installed, the same way
-/// `allow_not_found!` skips when `srt-live-transmit` is missing. Without this
-/// the `LIBSRT` lazy_static panics and poisons every other test that touches it.
+/// Whether a missing interop dependency may be skipped instead of failing.
+///
+/// An absent dependency must FAIL by default: these tests are the only check
+/// that srt-rs still speaks to the reference implementation, and a silent skip
+/// is indistinguishable from a passing interop suite. CI opts out only where
+/// the dependency genuinely cannot be provided (Windows, and the 32-bit leg
+/// when no i386 libsrt is installed).
+///
+/// An empty value counts as unset: a GitHub Actions `env:` entry whose
+/// expression evaluates to `''` is still *present* in the environment, so
+/// `is_ok()` alone would opt every platform out — which is exactly the bug
+/// this helper exists to prevent.
+fn interop_optional() -> bool {
+    env::var("SRT_ALLOW_NO_INTEROP_TESTS").is_ok_and(|v| !v.is_empty())
+}
+
+/// Require libsrt for a test that dlopens it: skip only if skipping is allowed,
+/// otherwise fail loudly. Without this the `LIBSRT` lazy_static panics and
+/// poisons every other test that touches it.
 macro_rules! require_libsrt {
     () => {
         if open_libsrt().is_none() {
+            if !interop_optional() {
+                return Err(anyhow::anyhow!(
+                    "libsrt could not be loaded, so this interop test cannot run. \
+                     Set LIBSRT_PATH, or set SRT_ALLOW_NO_INTEROP_TESTS=1 to skip."
+                ));
+            }
             log::error!("libsrt not available, skipping");
             return Ok(());
         }
@@ -45,7 +67,7 @@ macro_rules! allow_not_found {
     ($x:expr) => {
         match $x {
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if std::env::var("SRT_ALLOW_NO_INTEROP_TESTS").is_ok() {
+                if interop_optional() {
                     log::error!("could not find executable, skipping");
                     return Ok(());
                 } else {
