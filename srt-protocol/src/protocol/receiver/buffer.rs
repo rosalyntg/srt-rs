@@ -353,6 +353,48 @@ impl ReceiveBuffer {
         }
     }
 
+    /// When [`Self::drop_too_late_packets`] will be able to clear a missing
+    /// packet at the buffer front.
+    ///
+    /// A lost slot carries no timestamp, so it has no release time of its own
+    /// and [`Self::next_message_release_time`] used to return `None` for it —
+    /// meaning *no wakeup was scheduled at all*. The drop logic was willing to
+    /// clear the gap; nothing ever called it to do so. While packets keep
+    /// arriving each arrival drives a release attempt and the gap clears on
+    /// one of them, so the stall only becomes permanent once the stream goes
+    /// quiet — at which point every packet behind the gap is stranded for
+    /// good. Nothing will retransmit a packet the sender abandoned to its own
+    /// too-late drop, and the draft sends no DropRequest for one ("the
+    /// receiver is expected to drop it anyway", §3.2.9), so the receiver is
+    /// the only party that can resolve it.
+    ///
+    /// The deadline is the play time of the earliest later *present* packet
+    /// plus the tolerance window, matching `drop_too_late_packets`' own
+    /// threshold: waking any earlier would find nothing to drop.
+    ///
+    /// `None` when the front is not a loss, when nothing present sits behind
+    /// it yet, or without TLPKTDROP — then the stream is quasi-reliable and
+    /// waits for retransmission instead (deviation D1).
+    fn leading_loss_deadline(&self) -> Option<Instant> {
+        if !self.too_late_packet_drop {
+            return None;
+        }
+        let skip = self.leading_dropped();
+        if !matches!(self.buffer.get(skip)?, BufferPacket::Lost(_)) {
+            return None;
+        }
+        let next = self
+            .buffer
+            .iter()
+            .skip(skip)
+            .find_map(|p| p.data_packet())?;
+        Some(
+            self.remote_clock.instant_from(next.timestamp)
+                + self.tsbpd_latency
+                + self.tsbpd_tolerance,
+        )
+    }
+
     fn release_single_packet_message(&mut self, release_time: Instant) -> Option<(Instant, Bytes)> {
         Some((
             release_time,
@@ -426,6 +468,11 @@ impl ReceiveBuffer {
         // schedule past abandoned (Dropped) slots: pop_next_message drains
         // them unconditionally, so the next actionable event belongs to the
         // first packet behind them
+        // a missing front packet has no release time of its own; the next
+        // actionable event is the too-late drop that clears it
+        if let Some(deadline) = self.leading_loss_deadline() {
+            return Some(deadline);
+        }
         let front = self.buffer.get(self.leading_dropped())?.data_packet()?;
         let release = self.remote_clock.instant_from(front.timestamp) + self.tsbpd_latency;
         if !front.message_loc.contains(PacketLocation::FIRST)
@@ -1541,5 +1588,62 @@ mod receive_buffer {
             None
         );
         assert_eq!(buf.rx_acknowledged_time(), Duration::from_micros(0));
+    }
+
+    /// A missing packet at the buffer front must schedule its own drop.
+    ///
+    /// The drop logic is willing to clear the gap, but a lost slot has no
+    /// release time of its own, so `next_message_release_time` returned `None`
+    /// and nothing was ever scheduled to call it. Arrivals mask this — each
+    /// one drives a release attempt — so the stall only becomes permanent once
+    /// the stream goes quiet, stranding every packet behind the gap for good.
+    /// Nothing retransmits a packet the sender abandoned to its own too-late
+    /// drop, and the draft sends no DropRequest for one (§3.2.9: "the receiver
+    /// is expected to drop it anyway").
+    #[test]
+    fn missing_front_packet_schedules_its_drop() {
+        let tsbpd = Duration::from_secs(1);
+        let start = Instant::now();
+        let init_seq_num = SeqNumber(5);
+
+        let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+        anchor(&mut buf, start);
+
+        // init_seq_num itself never arrives; the packet behind it does
+        let pushed = buf.push_packet(
+            start,
+            DataPacket {
+                seq_number: init_seq_num + 1,
+                message_loc: PacketLocation::ONLY,
+                timestamp: TimeStamp::from_micros(0),
+                ..basic_pack()
+            },
+        );
+        assert!(matches!(pushed, Ok(ReceivedWithLoss(_))), "{pushed:?}");
+
+        // the gap is cleared one tolerance window after the play time of the
+        // packet behind it, and that moment must be *scheduled*
+        assert_eq!(
+            buf.next_message_release_time(),
+            Some(start + tsbpd + TOLERANCE)
+        );
+
+        // until then the gap may still be filled by a retransmission
+        assert_eq!(buf.pop_next_message(start + tsbpd), Ok(None));
+
+        // at the deadline the front is cleared, so the stream can resume even
+        // if no further packet ever arrives to drive it
+        match buf.pop_next_message(start + tsbpd + TOLERANCE) {
+            Err(MessageError {
+                never_received,
+                ref too_late_packets,
+                ..
+            }) => {
+                assert_eq!(never_received, 1);
+                assert_eq!(*too_late_packets, init_seq_num..init_seq_num + 2);
+            }
+            other => panic!("front was not cleared at its deadline: {other:?}"),
+        }
+        assert_eq!(buf.next_message_release_time(), None);
     }
 }
