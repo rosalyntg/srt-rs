@@ -116,6 +116,12 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     // alive to carry (the detector now asks whether the *connection* survived)
     do_full_lifecycle(392038551366293218, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(17149995747761525952, 2000, Crypto::Gcm, Net::DupCorrupt);
+    // one flipped byte in the handshake's socket id left the caller addressing
+    // a socket that does not exist, so every packet was discarded ahead of the
+    // statistics and 0 of 2000 were delivered; found four times in one campaign
+    // (5926743420849888013, 9310509030443626042, 1351069714570807535), each at
+    // a different byte of the field
+    do_full_lifecycle(12497489098852308130, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(9057710093616227324, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(14326474929215152156, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(4242424242, 2000, Crypto::Gcm, Net::DupCorrupt);
@@ -399,6 +405,49 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
             start,
             DEFAULT_CONNECT_TIMEOUT,
         ) {
+            // A corrupted socket id in the handshake response leaves the
+            // caller addressing a socket that does not exist. Every packet is
+            // then discarded by `DuplexConnection::handle_packet`'s socket-id
+            // filter -- which sits ahead of the statistics, so they do not even
+            // count it -- and the session is blackholed end to end: four soak
+            // seeds delivered 0 of 2000 this way, each from one flipped byte at
+            // a different position in the field.
+            //
+            // It is the fourth unauthenticated handshake field found to
+            // silently desynchronize a session, after latency, the initial
+            // sequence number, and the key length, and the only one of the four
+            // with nothing local to validate against: the socket id is learned
+            // from the peer, so the caller cannot check it. Production
+            // discovers it by the peer-idle timeout instead, because that same
+            // filter also sits ahead of `timers.reset_exp`, and then
+            // reconnects. That takes ~5s -- longer than this workload's stream
+            // -- so reconnect here the way the io layer would, rather than
+            // measuring delivery across a session that was dead on arrival.
+            Ok(pair)
+                if pair.caller.settings.remote_sockid != pair.listener.settings.local_sockid
+                    || pair.listener.settings.remote_sockid
+                        != pair.caller.settings.local_sockid =>
+            {
+                assert_eq!(
+                    net,
+                    Net::DupCorrupt,
+                    "only wire corruption can disagree on socket ids \
+                     (caller addresses {:?}, listener is {:?})",
+                    pair.caller.settings.remote_sockid,
+                    pair.listener.settings.local_sockid,
+                );
+                println!(
+                    "handshake attempt {attempt} agreed on no socket id \
+                     (caller addresses {:?}, listener is {:?}); retrying",
+                    pair.caller.settings.remote_sockid, pair.listener.settings.local_sockid,
+                );
+                attempt += 1;
+                assert!(
+                    attempt < 10,
+                    "handshake blackholed {attempt} times in a row"
+                );
+                continue;
+            }
             Ok(pair) => break pair,
             Err(rejection) => {
                 println!("handshake attempt {attempt} rejected: {rejection:?}; retrying");
