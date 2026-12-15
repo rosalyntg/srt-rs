@@ -110,6 +110,12 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     do_full_lifecycle(14762902539885138953, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(4608419048134503994, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(17428204008328163286, 2000, Crypto::Gcm, Net::DupCorrupt);
+    // the receiver died mid-stream while the application went on submitting
+    // into it: both read as complete streams against `app_sends` and failed
+    // the throughput bar for the 1071 and 1361 sends the connection was never
+    // alive to carry (the detector now asks whether the *connection* survived)
+    do_full_lifecycle(392038551366293218, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(17149995747761525952, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(9057710093616227324, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(14326474929215152156, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(4242424242, 2000, Crypto::Gcm, Net::DupCorrupt);
@@ -465,37 +471,57 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
     // UDP checksum absorbs most of these). The envelope still holds — the
     // oracle checked it above — but the throughput expectations only make
     // sense for the part of the stream the connection lived to carry.
+    //
+    // Death comes in two shapes, and only one of them is visible to the
+    // application. When the connection breaks *under* it, its submission loop
+    // stops, so `app_sends` falls short of the workload — and everything still
+    // inside the TSBPD pipeline at that moment is stranded, so a stream killed
+    // 32 sends in, at a 1s latency and 2ms spacing, correctly delivers nothing
+    // at all (seed 6066733560015614002: the sender died at +62ms and the
+    // receiver lived on to +7.4s with nothing left to receive).
+    //
+    // When the *receiver* dies the application cannot tell: it goes on
+    // submitting into a socket that will never deliver again, and `app_sends`
+    // reaches the full workload. Soak seeds 392038551366293218 and
+    // 17149995747761525952 died with their receiver gone 1.1s and 1.7s before
+    // the last send — the sender did not learn of it for another 2.4s — so
+    // both read as complete streams by that measure and then failed the
+    // throughput bar for the 1071 and 1361 sends the connection was never
+    // alive to carry. The receiver's close time is the signal, and the oracle
+    // already derives the deliverable count from it for COMP-5 (a closing
+    // connection returns no data whose time has not come: libsrt
+    // `receiveMessage`, core.cpp:7492-7500).
     let effective = report.summary.app_sends;
-    let terminated_early = effective < packets;
+    let deliverable = if effective < packets {
+        let pipeline =
+            receiver.settings().recv_tsbpd_latency.as_micros() / PACKET_SPACING.as_micros().max(1);
+        effective.saturating_sub(pipeline as usize)
+    } else {
+        report.summary.deliverable_sends
+    };
+    let terminated_early = deliverable < packets;
     if terminated_early {
         assert_eq!(
             net,
             Net::DupCorrupt,
             "only wire corruption may terminate the stream early \
-             (sent {effective} of {packets})"
+             ({deliverable} of {packets} sends were deliverable)"
         );
         println!(
-            "note: connection died after {effective} of {packets} sends \
-             (a corrupted control packet can read as Shutdown)"
+            "note: the connection died with {} of {packets} sends still to carry \
+             (a corrupted control packet can read as Shutdown)",
+            packets - deliverable
         );
     }
 
-    // Workload expectations, against what was actually submitted — minus the
-    // TSBPD pipeline when the connection died abruptly. Every packet waits one
-    // latency before release, so the last latency-worth of sends cannot have
-    // been delivered: a stream killed 32 sends in, at a 1s latency, correctly
-    // delivers nothing at all. A normal close drains the pipeline (it waits
-    // 2x latency), so only the early-termination case needs this.
-    let deliverable = if terminated_early {
-        let pipeline =
-            receiver.settings().recv_tsbpd_latency.as_micros() / PACKET_SPACING.as_micros().max(1);
-        effective.saturating_sub(pipeline as usize)
-    } else {
-        effective
-    };
+    // Workload expectations, against the part of the stream the connection
+    // lived to carry. A normal close drains the TSBPD pipeline (it waits
+    // 2x latency), so `deliverable` equals `effective` there and the bar is
+    // unchanged; only an abrupt death narrows it.
     assert!(
         total_recvd >= deliverable * 2 / 3,
-        "received {total_recvd} packets, expected >= {} (of {effective} submitted)",
+        "received {total_recvd} packets, expected >= {} (of {effective} submitted, \
+         {deliverable} deliverable)",
         deliverable * 2 / 3
     );
     assert_eq!(report.summary.app_deliveries, total_recvd);

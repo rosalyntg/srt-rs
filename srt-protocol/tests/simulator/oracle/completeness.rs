@@ -290,6 +290,16 @@ pub(super) fn delivery_progress(params: &EnvelopeParams, ledger: &Ledger, report
     // be systemic (key divergence, a wedged buffer, a dead path). The bound
     // is deliberately generous (correlated-loss bursts span dozens of
     // packets, not hundreds). Lossless runs are COMP-3's business.
+    // A send whose play time falls at or after the receiver's close was never
+    // deliverable (reasoning and citation below); the count is reported
+    // so throughput expectations can be stated against the stream the
+    // connection actually lived to carry.
+    let connection_alive_until = ledger.closed_at.receiver;
+    let deliverable = |send: &crate::simulator::oracle::ledger::SendRecord| {
+        connection_alive_until.is_none_or(|end| send.at + params.recv_latency < end)
+    };
+    report.summary.deliverable_sends = ledger.sends.iter().filter(|s| deliverable(s)).count();
+
     if !params.fault.lossless() {
         // A send whose play time falls at or after the receiver's close was
         // never deliverable: TSBPD holds it until `instant_from(ts) + latency`,
@@ -302,15 +312,6 @@ pub(super) fn delivery_progress(params: &EnvelopeParams, ledger: &Ledger, report
         // time; a genuine wedge still shows, since its run extends far beyond
         // one latency window (the two this clause caught ran 1433 and 211 sends
         // against a 500-send window) and interior runs are untouched.
-        let undeliverable_from = ledger.closed_at.receiver.map(|closed| {
-            closed
-                .checked_sub(params.recv_latency)
-                .unwrap_or(params.start)
-        });
-        let deliverable = |send: &crate::simulator::oracle::ledger::SendRecord| {
-            undeliverable_from.is_none_or(|cutoff| send.at < cutoff)
-        };
-
         let longest_run = ledger
             .sends
             .iter()

@@ -77,6 +77,14 @@ pub struct Observation {
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
     pub app_sends: usize,
+    /// Sends that could still have been delivered when the receiver closed.
+    ///
+    /// Equal to `app_sends` for a connection that lives to carry the whole
+    /// stream. Lower when the receiver died mid-stream, which an application
+    /// cannot see: it goes on submitting into a dead socket, so `app_sends`
+    /// counts submissions the connection was never alive to carry. Computed by
+    /// [`super::completeness::delivery_progress`] from COMP-5's own rule.
+    pub deliverable_sends: usize,
     pub app_deliveries: usize,
     pub delivered_gap_packets: usize,
     pub tail_undelivered: usize,
