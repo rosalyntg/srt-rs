@@ -141,6 +141,9 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     // answered for sequences it never sent: 161 phantom drops
     do_full_lifecycle(8847533598689434977, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(7347448989485254242, 2000, Crypto::Gcm, Net::DupCorrupt);
+    // 193 packets were still inside their TSBPD window when the connection
+    // closed; libsrt discards that tail too, so it is not stagnation
+    do_full_lifecycle(11030119665498685140, 2000, Crypto::Gcm, Net::DupCorrupt);
 }
 
 /// Deviation D1, fixed, demonstrated end-to-end: with `too_late_packet_drop
