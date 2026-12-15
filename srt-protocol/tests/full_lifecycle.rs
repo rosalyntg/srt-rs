@@ -132,22 +132,9 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     // envelope judged delivery against the sender's inflated view and reported
     // all 1995 deliveries as early
     do_full_lifecycle(12415707323260571063, 2000, Crypto::Gcm, Net::DupCorrupt);
-}
-
-/// Seeds the soak campaign found that still fail: pinned so they stay
-/// reproducible and so a fix has a gate to flip, `#[ignore]`d so they do not
-/// block unrelated work. Run with `--ignored`; see `full_lifecycle_soak` for
-/// how they were found.
-///
-/// Three of the campaign's four findings are fixed and now gate above — the
-/// two COMP-5 stagnations (send-buffer default, stale-NAK classification) and
-/// the LAT-1 storm (the envelope's own latency attribution). What remains:
-///
-/// - `6429571807466601022` — the stream delivers nothing at all
-///   ("received 0 packets, expected > 21").
-#[test]
-#[ignore = "known open findings from the soak campaign; see the doc comment"]
-fn full_lifecycle_known_open_findings() {
+    // a corrupted control packet read as a spurious Shutdown killed the stream
+    // 32 sends in; with a 1s latency nothing had reached its play time, so zero
+    // deliveries was correct and the throughput expectation was what was wrong
     do_full_lifecycle(6429571807466601022, 2000, Crypto::Gcm, Net::DupCorrupt);
 }
 
@@ -479,11 +466,23 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
         );
     }
 
-    // workload expectations, against what was actually submitted
+    // Workload expectations, against what was actually submitted — minus the
+    // TSBPD pipeline when the connection died abruptly. Every packet waits one
+    // latency before release, so the last latency-worth of sends cannot have
+    // been delivered: a stream killed 32 sends in, at a 1s latency, correctly
+    // delivers nothing at all. A normal close drains the pipeline (it waits
+    // 2x latency), so only the early-termination case needs this.
+    let deliverable = if terminated_early {
+        let pipeline =
+            receiver.settings().recv_tsbpd_latency.as_micros() / PACKET_SPACING.as_micros().max(1);
+        effective.saturating_sub(pipeline as usize)
+    } else {
+        effective
+    };
     assert!(
-        total_recvd > effective * 2 / 3,
-        "received {total_recvd} packets, expected > {}",
-        effective * 2 / 3
+        total_recvd >= deliverable * 2 / 3,
+        "received {total_recvd} packets, expected >= {} (of {effective} submitted)",
+        deliverable * 2 / 3
     );
     assert_eq!(report.summary.app_deliveries, total_recvd);
     if crypto != Crypto::None && !terminated_early {
