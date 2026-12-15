@@ -136,6 +136,11 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     // 32 sends in; with a 1s latency nothing had reached its play time, so zero
     // deliveries was correct and the throughput expectation was what was wrong
     do_full_lifecycle(6429571807466601022, 2000, Crypto::Gcm, Net::DupCorrupt);
+    // a corrupted (unauthenticated) init_seq_num offset the two sides' sequence
+    // spaces by 161, so the receiver read the gap as loss and the sender
+    // answered for sequences it never sent: 161 phantom drops
+    do_full_lifecycle(8847533598689434977, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(7347448989485254242, 2000, Crypto::Gcm, Net::DupCorrupt);
 }
 
 /// Deviation D1, fixed, demonstrated end-to-end: with `too_late_packet_drop

@@ -54,6 +54,63 @@ fn asymmetric_latency_judges_lat_1_by_the_receivers_contract() {
     );
 }
 
+/// A DropRequest covering sequences the sender never emitted must not count
+/// against the conservation identity. This happens for real: the handshake's
+/// `init_seq_num` is unauthenticated, so a corrupted one offsets the two
+/// sides' sequence spaces, the receiver reads the gap as loss and NAKs it, and
+/// the sender answers for sequences that never existed. Both sides are correct
+/// on what they know; only the oracle can tell.
+#[test]
+fn phantom_drop_requests_do_not_break_conservation() {
+    let start = Instant::now();
+    let mut oracle = Oracle::new(params(start, lossy()));
+    let mut now = start;
+    for i in 0..10u32 {
+        now = start + Duration::from_millis(u64::from(i) * 10);
+        let payload = i.to_string().into_bytes();
+        oracle.on_app_send(now, &Bytes::copy_from_slice(&payload));
+        let packet = data_packet(100 + i, &payload);
+        oracle.on_wire_packet(
+            Side::Sender,
+            now,
+            &packet,
+            WireFate::Delivered {
+                at: now + Duration::from_millis(1),
+            },
+        );
+        oracle.on_packet_ingested(Side::Receiver, &packet);
+        oracle.on_app_deliver(now + LATENCY, now, &Bytes::copy_from_slice(&payload));
+    }
+
+    // the sender answers a phantom gap below the data: sequences 50..=59 were
+    // never emitted, and the receiver counts all ten as dropped
+    let drop = Packet::Control(ControlPacket {
+        timestamp: TimeStamp::MIN,
+        dest_sockid: SocketId(1),
+        control_type: ControlTypes::DropRequest {
+            msg_to_drop: MsgNumber(0),
+            range: SeqNumber(50)..=SeqNumber(59),
+        },
+    });
+    oracle.on_wire_packet(Side::Sender, now, &drop, WireFate::Delivered { at: now });
+
+    oracle.on_app_send_closed(now);
+    oracle.on_closed(Side::Sender, now + Duration::from_millis(10));
+    oracle.on_closed(Side::Receiver, now + Duration::from_millis(20));
+
+    let mut receiver_stats = stats();
+    receiver_stats.rx_unique_data = 10;
+    receiver_stats.rx_dropped_data = 10; // all phantom
+    let mut sender_stats = stats();
+    sender_stats.tx_unique_data = 10;
+
+    let report = oracle.finish(now + Duration::from_secs(1), &sender_stats, &receiver_stats);
+    assert!(
+        !hard_clauses(&report).contains(&Clause::Con5),
+        "phantom drops must not read as double-counting: {report:?}"
+    );
+}
+
 fn params(start: Instant, fault: FaultModel) -> EnvelopeParams {
     EnvelopeParams {
         start,

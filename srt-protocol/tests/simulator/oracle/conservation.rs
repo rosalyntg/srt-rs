@@ -174,12 +174,33 @@ pub(super) fn received_matches_delivered(
 /// - an orphaned receiver's close clears the buffer without draining it.
 pub(super) fn cross_side_delivery_law(
     _params: &EnvelopeParams,
-    _ledger: &Ledger,
+    ledger: &Ledger,
     sender: &SocketStatistics,
     receiver: &SocketStatistics,
     report: &mut Report,
 ) {
-    let lhs = receiver.rx_unique_data + receiver.rx_dropped_data;
+    // Phantom drops: the handshake's init_seq_num is unauthenticated (D23's
+    // class — so is the latency field), and a corrupted one leaves the two
+    // sides' sequence spaces offset. The receiver then opens its buffer behind
+    // where the sender's data actually starts, reads the gap as loss, and NAKs
+    // it; the sender answers with a DropRequest for sequences it never sent and
+    // the receiver dutifully counts them. Both sides are behaving correctly on
+    // the information they have — only the oracle, which knows what was
+    // actually emitted, can tell these apart, so they are excluded from an
+    // identity about real packets. (Measured: seed 8847533598689434977 sees a
+    // 161-sequence offset and exactly 161 phantom drops.)
+    let phantom_drops = ledger
+        .drop_requests
+        .iter()
+        .map(|request| {
+            let (lo, hi) = request.range;
+            let width = u64::from(hi.wrapping_sub(lo)) + 1;
+            let real = ledger.send_indices_in_seq_range(request.range).len() as u64;
+            width.saturating_sub(real)
+        })
+        .sum::<u64>();
+
+    let lhs = (receiver.rx_unique_data + receiver.rx_dropped_data).saturating_sub(phantom_drops);
     let rhs = sender.tx_unique_data;
     if lhs > rhs {
         report.violation(
