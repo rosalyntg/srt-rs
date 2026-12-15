@@ -41,6 +41,11 @@ pub enum KeyMaterialError {
     // check, so accepting one would poison every subsequent decryption
     SaltChanged,
     CipherChanged(CipherType, CipherType),
+    /// The SEK length is a session constant too: PBKEYLEN is negotiated once,
+    /// during the handshake. A refresh at a different length is rejected like
+    /// a changed salt or cipher ("KMX refresh came in with a DIFFERENT KEY
+    /// LEN", libsrt crypto.cpp:207-211).
+    KeyLengthChanged(KeySize, KeySize),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -91,6 +91,24 @@ impl Decryption {
         }
 
         let new_keys = StreamEncryptionKeys::unwrap_from(key_settings, &keying_material)?;
+
+        // The SEK length is the third session constant: PBKEYLEN is negotiated
+        // once, in the handshake, and `unwrap_from` adopts whatever length the
+        // message carries — so without this check a peer that rotates PBKEYLEN
+        // mid-session would have the new length silently installed, while the
+        // reference implementation tears the connection down instead ("KMX
+        // refresh came in with a DIFFERENT KEY LEN", libsrt crypto.cpp:207-211).
+        // Unlike a forged salt, a forged length cannot get this far — the length
+        // picks the KEK size, so a tampered one fails the keywrap check above —
+        // which makes this a correctness guard against a legitimate-but-wrong
+        // peer rather than a hostile one.
+        if new_keys.key_size() != stream_keys.key_size() {
+            return Err(KeyLengthChanged(
+                stream_keys.key_size(),
+                new_keys.key_size(),
+            ));
+        }
+
         *stream_keys = new_keys;
         Ok(Some(keying_material))
     }
@@ -439,6 +457,32 @@ mod tests {
         assert!(
             decryption.refresh_key_material(cipher_corrupted).is_err(),
             "a mid-session cipher change must be rejected"
+        );
+
+        // a well-formed refresh at a DIFFERENT key length: same salt, same
+        // cipher, and keys legitimately wrapped under a KEK of the new size, so
+        // the keywrap integrity check passes. Only an explicit guard can reject
+        // it, and the reference implementation has one — "KMX refresh came in
+        // with a DIFFERENT KEY LEN" (libsrt crypto.cpp:207-211) — because the
+        // SEK length is a session constant exactly like the salt and cipher.
+        let mut relengthened = km.clone();
+        let salt = key::Salt::try_from(km.salt.as_slice()).unwrap();
+        let kek = key::KeyEncryptionKey::new(
+            &KeySettings {
+                key_size: KeySize::AES256,
+                passphrase: key_settings().passphrase,
+            },
+            &salt,
+        );
+        // two 32-byte keys, matching the EVEN|ODD flags the refresh carries
+        relengthened.wrapped_keys = kek.encrypt_wrapped_keys(&[0x5a; 64]);
+        assert_eq!(
+            decryption.refresh_key_material(relengthened),
+            Err(KeyMaterialError::KeyLengthChanged(
+                KeySize::AES192,
+                KeySize::AES256
+            )),
+            "a mid-session key-length change must be rejected"
         );
 
         // the clean message still installs (same salt, same cipher)
