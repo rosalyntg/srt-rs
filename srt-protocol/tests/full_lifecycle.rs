@@ -227,6 +227,98 @@ fn fault_closure(seed: u64, start: Instant, net: Net) -> Box<dyn FnMut(Instant) 
     }
 }
 
+/// Random-seed soak campaign. Not a gate: the gating tests above run pinned
+/// seeds, which is what a CI job should assert on, while *discovery* belongs
+/// here — a new failure becomes a new pinned seed rather than a red build for
+/// whoever happened to push.
+///
+/// Parameterised by environment so one invocation per configuration can run in
+/// parallel: `SOAK_SECONDS` (wall-clock budget, default 60), `SOAK_BASE` (the
+/// seed stream, so a campaign replays exactly), and `SOAK_CONFIG` (one of
+/// `gcm-dupcorrupt`, `gcm-bursty`, `ctr-iid`, `plain-bursty`).
+///
+/// Each seed runs inside `catch_unwind` so a failure records the seed and the
+/// batch continues; the test fails at the end with every failing seed listed.
+#[test]
+#[ignore = "soak: random-seed discovery campaign, run manually or in a soak lane"]
+fn full_lifecycle_soak() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn env_u64(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    let budget = Duration::from_secs(env_u64("SOAK_SECONDS", 60));
+    let base = env_u64("SOAK_BASE", 0);
+    let config = std::env::var("SOAK_CONFIG").unwrap_or_else(|_| "gcm-dupcorrupt".into());
+    let (crypto, net) = match config.as_str() {
+        "gcm-dupcorrupt" => (Crypto::Gcm, Net::DupCorrupt),
+        "gcm-bursty" => (Crypto::Gcm, Net::Bursty),
+        "ctr-iid" => (Crypto::Ctr, Net::Iid),
+        // not a configuration the gating tests use (CTR has no tag, so
+        // corrupted payloads reach the application and trip INT-1 legitimately)
+        // — included so a soak can tell a handshake-phase failure apart from a
+        // data-phase one and answer "does this need GCM at all?"
+        "ctr-dupcorrupt" => (Crypto::Ctr, Net::DupCorrupt),
+        "plain-bursty" => (Crypto::None, Net::Bursty),
+        other => panic!("unknown SOAK_CONFIG {other}"),
+    };
+
+    // SOAK_SEED reproduces exactly one seed with the normal panic hook and
+    // full report output — the way a campaign finding gets diagnosed
+    if let Ok(seed) = std::env::var("SOAK_SEED") {
+        let seed: u64 = seed.parse().expect("SOAK_SEED must be a u64");
+        eprintln!("SOAK SINGLE config={config} seed={seed}");
+        do_full_lifecycle(seed, 2000, crypto, net);
+        return;
+    }
+
+    let deadline = Instant::now() + budget;
+    let mut rng = StdRng::seed_from_u64(base);
+    let mut failures: Vec<u64> = Vec::new();
+    let mut runs = 0u64;
+
+    // the default hook would print a backtrace per failing seed, which buries
+    // the campaign summary; the payload is captured and reported instead
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+
+    while Instant::now() < deadline {
+        let seed: u64 = rng.gen();
+        runs += 1;
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            do_full_lifecycle(seed, 2000, crypto, net)
+        })) {
+            let why = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("<non-string panic>")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            eprintln!("SOAK FAIL config={config} seed={seed} why={why}");
+            failures.push(seed);
+        }
+    }
+
+    std::panic::set_hook(previous_hook);
+
+    eprintln!(
+        "SOAK DONE config={config} base={base} runs={runs} failures={}: {failures:?}",
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "soak found {} failing seed(s) in config {config}: {failures:?}",
+        failures.len()
+    );
+}
+
 fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Report {
     println!("full_lifecycle seed is {seed} ({crypto:?}, {net:?})");
 
