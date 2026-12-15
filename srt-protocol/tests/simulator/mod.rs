@@ -87,6 +87,12 @@ impl PeerSimulator {
         }
     }
 
+    /// How many inputs are still queued for this peer — i.e. what is in
+    /// flight toward it, for diagnosing a stalled exchange.
+    pub fn pending_count(&self) -> usize {
+        self.input.len()
+    }
+
     fn has_scheduled_input(&self, now: Instant) -> bool {
         self.input
             .peek()
