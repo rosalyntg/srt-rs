@@ -194,10 +194,42 @@ enum CryptoCfg {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum HsAction {
-    Deliver { to: Side, idx: usize },
-    Drop { to: Side, idx: usize },
-    CorruptCookie { to: Side, idx: usize },
+    Deliver {
+        to: Side,
+        idx: usize,
+    },
+    Drop {
+        to: Side,
+        idx: usize,
+    },
+    CorruptCookie {
+        to: Side,
+        idx: usize,
+    },
+    CorruptField {
+        to: Side,
+        idx: usize,
+        field: HsField,
+    },
     AdvanceTime,
+}
+
+/// A handshake field a single flipped byte can change in flight. None of them
+/// is authenticated — SRT's handshake carries no integrity check at all — and
+/// each produced a real finding in the deterministic simulator, by seed luck,
+/// before the model could express it:
+///
+/// - `InitSeqNum`: the two sides' sequence spaces end up offset, so the
+///   receiver reads the gap as loss and the sender answers for packets it
+///   never sent (measured: a 161-sequence offset, 161 phantom drops).
+/// - `Latency`: the sides negotiate different contracts (measured:
+///   `1000ms = 0x03E8` becoming `7656ms = 0x1DE8`, one high-byte flip).
+/// - `KeySize`: the advertised PBKEYLEN, which the peer adopts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HsField {
+    InitSeqNum,
+    Latency,
+    KeySize,
 }
 
 /// One real pending-connection state machine, or its terminal outcome.
@@ -255,6 +287,9 @@ struct HsState {
     /// First wire round-trip failure: a packet this implementation produced
     /// did not survive serialize→parse unchanged.
     wire_violation: Option<String>,
+    /// A handshake field was corrupted in flight, so the two sides may
+    /// legitimately disagree about what they negotiated.
+    field_corrupted: bool,
     fingerprint: u64,
 }
 
@@ -267,7 +302,7 @@ impl HsState {
         // Debug output is within-run stable, which is all dedup needs; it
         // over-distinguishes (e.g. forked RNG positions) but never conflates.
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{}",
             self.a,
             self.b,
             self.wire_to_a,
@@ -276,6 +311,7 @@ impl HsState {
             self.agreement_violation,
             self.corrupted_accept,
             self.wire_violation,
+            self.field_corrupted,
         )
         .hash(&mut h);
         self.fingerprint = h.finish();
@@ -316,6 +352,8 @@ struct HandshakeModel {
     max_drops: Option<u8>,
     /// Enable the `CorruptCookie` action (cookie-property configurations).
     corrupt_cookie: bool,
+    /// Enable the `CorruptField` action (handshake-integrity configurations).
+    corrupt_fields: bool,
     check_liveness: bool,
     wire_cap: usize,
     /// Safety configurations may treat cap overflow as a free drop; liveness
@@ -632,6 +670,17 @@ impl HandshakeModel {
     }
 
     fn note_agreement(&self, s: &mut HsState) {
+        // A corrupted handshake field legitimately desynchronizes the two
+        // sides: SRT authenticates no part of the handshake, so neither peer
+        // can detect it and libsrt has the same exposure. The contract is
+        // therefore "they agree unless a field was corrupted". The converse
+        // matters just as much, so the corrupting configuration also asserts
+        // that disagreement is genuinely reachable: if srt-rs ever started
+        // validating these fields, that property would fail and say so instead
+        // of the change passing silently.
+        if s.field_corrupted {
+            return;
+        }
         if s.agreement_violation.is_none() && s.both_done() {
             if let (Some(a), Some(b)) = (s.a.settings(), s.b.settings()) {
                 s.agreement_violation = check_agreement(self.crypto, a, b);
@@ -717,6 +766,7 @@ impl Model for HandshakeModel {
             agreement_violation: None,
             corrupted_accept: false,
             wire_violation: None,
+            field_corrupted: false,
             fingerprint: 0,
         };
         // t=0: the io layers fire the first tick immediately (establish.rs
@@ -740,6 +790,20 @@ impl Model for HandshakeModel {
                 actions.push(HsAction::Deliver { to, idx });
                 if state.drops_remaining.is_none_or(|left| left > 0) && !drops_quiescent {
                     actions.push(HsAction::Drop { to, idx });
+                }
+                if self.corrupt_fields
+                    && !state.field_corrupted
+                    && matches!(
+                        &entry.packet,
+                        Packet::Control(ControlPacket {
+                            control_type: ControlTypes::Handshake(_),
+                            ..
+                        })
+                    )
+                {
+                    for field in [HsField::InitSeqNum, HsField::Latency, HsField::KeySize] {
+                        actions.push(HsAction::CorruptField { to, idx, field });
+                    }
                 }
                 if self.corrupt_cookie
                     && !entry.cookie_corrupted
@@ -780,6 +844,42 @@ impl Model for HandshakeModel {
                     *left -= 1;
                 }
             }
+            HsAction::CorruptField { to, idx, field } => {
+                let entry = match to {
+                    Side::A => &mut s.wire_to_a[idx],
+                    Side::B => &mut s.wire_to_b[idx],
+                };
+                if let Packet::Control(ControlPacket {
+                    control_type: ControlTypes::Handshake(hs),
+                    ..
+                }) = &mut entry.packet
+                {
+                    // each mutation is the magnitude a single flipped byte gives
+                    match field {
+                        HsField::InitSeqNum => hs.init_seq_num += 161,
+                        HsField::Latency => {
+                            if let HandshakeVsInfo::V5(info) = &mut hs.info {
+                                match &mut info.ext_hs {
+                                    Some(SrtControlPacket::HandshakeRequest(req))
+                                    | Some(SrtControlPacket::HandshakeResponse(req)) => {
+                                        req.recv_latency = Duration::from_millis(7656);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        HsField::KeySize => {
+                            if let HandshakeVsInfo::V5(info) = &mut hs.info {
+                                info.key_size = match info.key_size {
+                                    KeySize::AES256 => KeySize::AES128,
+                                    _ => KeySize::AES256,
+                                };
+                            }
+                        }
+                    }
+                    s.field_corrupted = true;
+                }
+            }
             HsAction::CorruptCookie { to, idx } => {
                 let entry = match to {
                     Side::A => &mut s.wire_to_a[idx],
@@ -809,6 +909,12 @@ impl Model for HandshakeModel {
             "every packet survives the wire round trip unchanged",
             |_, s| s.wire_violation.is_none(),
         ));
+        if self.corrupt_fields {
+            properties.push(Property::<Self>::sometimes(
+                "a corrupted handshake field can desynchronize the contract",
+                |_, s| s.field_corrupted && s.both_done(),
+            ));
+        }
         if self.corrupt_cookie {
             properties.push(Property::<Self>::always(
                 "a corrupted-cookie handshake never connects the listener",
@@ -856,6 +962,10 @@ fn peer_tag(p: &Peer) -> &'static str {
 }
 
 struct RunResult {
+    /// For the corrupting configuration: an example trace where the two sides
+    /// connected and disagree. A `sometimes` property is only meaningful if
+    /// something asserts the example was actually found.
+    desync_example: Option<String>,
     agreement_ce: Option<String>,
     cookie_ce: Option<String>,
     liveness_ce: Option<String>,
@@ -874,6 +984,9 @@ fn run(model: HandshakeModel, label: &str) -> RunResult {
         .map(summarize);
     // the trace alone would not say *what* differed, so the offending
     // sent/received pair is appended from the final state
+    let desync_example = checker
+        .discovery("a corrupted handshake field can desynchronize the contract")
+        .map(summarize);
     let wire_ce = checker
         .discovery("every packet survives the wire round trip unchanged")
         .map(|path| {
@@ -910,6 +1023,7 @@ fn run(model: HandshakeModel, label: &str) -> RunResult {
         wire_ce.is_some(),
     );
     RunResult {
+        desync_example,
         agreement_ce,
         cookie_ce,
         liveness_ce,
@@ -926,6 +1040,7 @@ fn fast_liveness(mode: Mode, crypto: CryptoCfg, horizon_ms: u64, drops: u8) -> H
         crypto,
         max_drops: Some(drops),
         corrupt_cookie: false,
+        corrupt_fields: false,
         check_liveness: true,
         wire_cap: 8,
         overflow_is_drop: false,
@@ -1020,6 +1135,7 @@ fn corrupted_cookie_is_never_accepted() {
             crypto: CryptoCfg::Plain,
             max_drops: None,
             corrupt_cookie: true,
+            corrupt_fields: false,
             check_liveness: false,
             wire_cap: 4,
             overflow_is_drop: true,
@@ -1164,6 +1280,7 @@ fn handshake_safety_exhaustive() {
                 crypto,
                 max_drops: None,
                 corrupt_cookie: false,
+                corrupt_fields: false,
                 check_liveness: false,
                 wire_cap: 4,
                 overflow_is_drop: true,
@@ -1175,4 +1292,44 @@ fn handshake_safety_exhaustive() {
         }
         assert!(result.states > 0);
     }
+}
+
+/// Handshake integrity, or its absence. SRT authenticates no part of the
+/// handshake, so one flipped byte in an unauthenticated field leaves the two
+/// sides disagreeing about what they negotiated — and three of this project's
+/// simulator findings were exactly that, each caught by seed luck:
+/// `init_seq_num` (a 161-sequence offset, producing 161 phantom drops), the
+/// latency extension (1000ms read as 7656ms), and the advertised PBKEYLEN.
+///
+/// This configuration covers the class at its bound rather than by chance. It
+/// asserts two things: that an uncorrupted handshake always agrees (the
+/// AGREEMENT property, which skips corrupted runs), and that a corrupted one
+/// *can* reach a connected-but-disagreeing state. The second is the one that
+/// would fail if srt-rs started validating these fields — a change that would
+/// otherwise pass silently.
+#[test]
+#[ignore = "heavy in debug: three field mutations per in-flight handshake; run by the stateright-heavy CI lane"]
+fn corrupted_handshake_fields_desynchronize_the_contract() {
+    let result = run(
+        HandshakeModel {
+            start: Instant::now(),
+            horizon: Duration::from_millis(400),
+            mode: Mode::CallerListener,
+            crypto: CryptoCfg::Both,
+            max_drops: Some(0),
+            corrupt_cookie: false,
+            corrupt_fields: true,
+            check_liveness: false,
+            wire_cap: 8,
+            overflow_is_drop: true,
+        },
+        "caller/listener, handshake-field corruption, safety",
+    );
+    assert_clean(&result);
+    assert!(
+        result.desync_example.is_some(),
+        "the checker must actually reach a connected-but-disagreeing state; without \
+         this the sometimes-property is decorative and a change that started \
+         validating these fields would pass silently"
+    );
 }
