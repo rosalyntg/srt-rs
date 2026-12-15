@@ -4,6 +4,21 @@ All notable changes to this project are documented here. Versions apply to the
 whole workspace: `srt-protocol`, `srt-tokio`, `srt-c`, and `srt-transmit` are
 released together.
 
+## [Unreleased]
+
+### Changed
+
+- **The default send buffer is no longer 264x smaller than the receive buffer.**
+  `Sender::buffer_size` defaulted to 46592 bytes — which is the *minimum legal
+  receive buffer*, not a send-buffer size — giving ~32 packets at a 1500-byte
+  segment, while the receiver defaulted to 8192x1500. libsrt defaults both
+  directions to `DEF_BUFFER_SIZE = 8192` packets (`socketconfig.h`), and srt-rs
+  now matches. With any latency worth configuring, 32 packets in flight meant
+  the sender's own too-late-packet-drop shed most of a stream: a simulation run
+  measured 1605 of 2000 packets abandoned by the sender. Applications that
+  relied on the small default will now see a larger send buffer (12 MB,
+  the same as the receive buffer); set `SRTO_SNDBUF` to restore a smaller one.
+
 ## [0.5.0]
 
 A hardening release. Everything wire-visible in it was verified against libsrt
