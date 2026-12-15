@@ -6,6 +6,19 @@ released together.
 
 ## [Unreleased]
 
+### Security
+
+- **The caller now verifies the initial sequence number the responder echoes.**
+  SRT's handshake carries no integrity check, so a conclusion response
+  corrupted or spoofed in flight could change the agreed initial sequence
+  number and desynchronize the two sides' sequence spaces. In simulation a
+  3,801,088-sequence offset left the receiver's buffer that far ahead of the
+  sender's data: every packet arrived "too late", nothing was ever
+  acknowledged, and a connection that looked established delivered nothing at
+  all. libsrt has always checked this and calls it a security check
+  (`core.cpp`, `MJ_SETUP`/`MN_SECURITY`); srt-rs carried a TODO for it.
+  Rendezvous is exempt, as it is in the reference, since both sides choose.
+
 ### Fixed
 
 - **A NAK for already-acknowledged data was answered with a DropRequest**,

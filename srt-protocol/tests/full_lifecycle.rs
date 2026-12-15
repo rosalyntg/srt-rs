@@ -144,6 +144,12 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     // 193 packets were still inside their TSBPD window when the connection
     // closed; libsrt discards that tail too, so it is not stagnation
     do_full_lifecycle(11030119665498685140, 2000, Crypto::Gcm, Net::DupCorrupt);
+    // a corrupted conclusion response echoed an initial sequence number
+    // 3,801,088 away from the one sent, leaving the receiver's buffer that far
+    // ahead of the sender's data: every packet arrived too late, nothing was
+    // acknowledged, and an apparently-established connection delivered nothing
+    do_full_lifecycle(539041290483274107, 2000, Crypto::Gcm, Net::DupCorrupt);
+    do_full_lifecycle(16272284118837065399, 2000, Crypto::Gcm, Net::DupCorrupt);
 }
 
 /// Deviation D1, fixed, demonstrated end-to-end: with `too_late_packet_drop

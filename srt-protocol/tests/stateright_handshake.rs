@@ -289,7 +289,7 @@ struct HsState {
     wire_violation: Option<String>,
     /// A handshake field was corrupted in flight, so the two sides may
     /// legitimately disagree about what they negotiated.
-    field_corrupted: bool,
+    corrupted_field: Option<HsField>,
     fingerprint: u64,
 }
 
@@ -302,7 +302,7 @@ impl HsState {
         // Debug output is within-run stable, which is all dedup needs; it
         // over-distinguishes (e.g. forked RNG positions) but never conflates.
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}",
             self.a,
             self.b,
             self.wire_to_a,
@@ -311,7 +311,7 @@ impl HsState {
             self.agreement_violation,
             self.corrupted_accept,
             self.wire_violation,
-            self.field_corrupted,
+            self.corrupted_field,
         )
         .hash(&mut h);
         self.fingerprint = h.finish();
@@ -670,15 +670,18 @@ impl HandshakeModel {
     }
 
     fn note_agreement(&self, s: &mut HsState) {
-        // A corrupted handshake field legitimately desynchronizes the two
-        // sides: SRT authenticates no part of the handshake, so neither peer
-        // can detect it and libsrt has the same exposure. The contract is
-        // therefore "they agree unless a field was corrupted". The converse
-        // matters just as much, so the corrupting configuration also asserts
-        // that disagreement is genuinely reachable: if srt-rs ever started
-        // validating these fields, that property would fail and say so instead
-        // of the change passing silently.
-        if s.field_corrupted {
+        // A corrupted handshake field desynchronizes the two sides, and for
+        // most fields neither peer can tell: SRT authenticates no part of the
+        // handshake and libsrt has the same exposure, so disagreement there is
+        // correct behaviour rather than a bug.
+        //
+        // `InitSeqNum` is the exception, and the distinction is the point. The
+        // responder echoes the sequence number it was sent, so the caller can
+        // compare — libsrt calls that a security check and so does srt-rs now.
+        // Agreement must therefore still hold for a corrupted ISN: the caller
+        // is required to reject it rather than establish a desynchronized
+        // connection. If that check were ever removed, this is what fails.
+        if matches!(s.corrupted_field, Some(HsField::Latency | HsField::KeySize)) {
             return;
         }
         if s.agreement_violation.is_none() && s.both_done() {
@@ -766,7 +769,7 @@ impl Model for HandshakeModel {
             agreement_violation: None,
             corrupted_accept: false,
             wire_violation: None,
-            field_corrupted: false,
+            corrupted_field: None,
             fingerprint: 0,
         };
         // t=0: the io layers fire the first tick immediately (establish.rs
@@ -792,7 +795,7 @@ impl Model for HandshakeModel {
                     actions.push(HsAction::Drop { to, idx });
                 }
                 if self.corrupt_fields
-                    && !state.field_corrupted
+                    && state.corrupted_field.is_none()
                     && matches!(
                         &entry.packet,
                         Packet::Control(ControlPacket {
@@ -877,7 +880,7 @@ impl Model for HandshakeModel {
                             }
                         }
                     }
-                    s.field_corrupted = true;
+                    s.corrupted_field = Some(field);
                 }
             }
             HsAction::CorruptCookie { to, idx } => {
@@ -912,7 +915,7 @@ impl Model for HandshakeModel {
         if self.corrupt_fields {
             properties.push(Property::<Self>::sometimes(
                 "a corrupted handshake field can desynchronize the contract",
-                |_, s| s.field_corrupted && s.both_done(),
+                |_, s| s.corrupted_field.is_some() && s.both_done(),
             ));
         }
         if self.corrupt_cookie {

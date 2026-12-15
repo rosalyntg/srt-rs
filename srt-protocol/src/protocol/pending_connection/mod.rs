@@ -19,6 +19,13 @@ use crate::{connection::Connection, options::StreamId, packet::*, settings::KeyS
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum ConnectError {
+    /// The responder echoed a different initial sequence number than the one
+    /// it was sent: the handshake was corrupted or spoofed in flight. libsrt
+    /// treats this as a security failure (MJ_SETUP/MN_SECURITY).
+    MismatchedInitialSequenceNumber {
+        expected: SeqNumber,
+        actual: SeqNumber,
+    },
     ControlExpected(DataPacket),
     HandshakeExpected(ControlTypes),
     InductionExpected(HandshakeControlInfo),
@@ -83,6 +90,10 @@ impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         use ConnectError::*;
         match self {
+            MismatchedInitialSequenceNumber { expected, actual } => write!(
+                f,
+                "the responder echoed initial sequence number {actual:?}, not the {expected:?} it was sent"
+            ),
             ControlExpected(pack) => write!(f, "Expected Control packet, found {pack:?}"),
             HandshakeExpected(got) => write!(f, "Expected Handshake packet, found: {got:?}"),
             InductionExpected(got) => write!(f, "Expected Induction (1) packet, found: {got:?}"),

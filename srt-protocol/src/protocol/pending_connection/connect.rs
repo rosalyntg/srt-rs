@@ -139,7 +139,12 @@ impl Connect {
     ) -> ConnectionResult {
         match (info.shake_type, info.info.version(), from) {
             (ShakeType::Conclusion, 5, from) if from == self.remote => {
-                let settings = match initiator.finish_hsv5_initiation(&info, from, now) {
+                let settings = match initiator.finish_hsv5_initiation(
+                    &info,
+                    from,
+                    now,
+                    Some(self.starting_send_seqnum),
+                ) {
                     Ok(s) => s,
                     Err(rr) => return NotHandled(rr),
                 };

@@ -349,7 +349,8 @@ impl Rendezvous {
                     );
 
                     let settings =
-                        match initiator.finish_hsv5_initiation(info, self.remote_public, now) {
+                        match initiator.finish_hsv5_initiation(info, self.remote_public, now, None)
+                        {
                             Ok(s) => s,
                             Err(r) => return NotHandled(r),
                         };
@@ -415,7 +416,8 @@ impl Rendezvous {
                     let agreement = self.gen_packet(ShakeType::Agreement, hsv5);
 
                     let settings =
-                        match initiator.finish_hsv5_initiation(info, self.remote_public, now) {
+                        match initiator.finish_hsv5_initiation(info, self.remote_public, now, None)
+                        {
                             Ok(s) => s,
                             Err(r) => return NotHandled(r),
                         };
@@ -464,7 +466,8 @@ impl Rendezvous {
             ShakeType::Conclusion => match extract_ext_info(info) {
                 Ok(Some(SrtControlPacket::HandshakeResponse(_))) => {
                     let connection =
-                        match initiator.finish_hsv5_initiation(info, self.remote_public, now) {
+                        match initiator.finish_hsv5_initiation(info, self.remote_public, now, None)
+                        {
                             Ok(c) => c,
                             Err(e) => return NotHandled(e),
                         };
