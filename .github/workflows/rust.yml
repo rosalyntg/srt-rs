@@ -22,9 +22,14 @@ jobs:
           - os: ubuntu
             extra_flags: --target=i686-unknown-linux-gnu
 
-    # disable SRT interop tests on windows
     env:
-      SRT_ALLOW_NO_INTEROP_TESTS: matrix.os == "windows" && 1 || null
+      # Where a missing interop dependency may be skipped instead of failing.
+      # This was previously the bare text `matrix.os == "windows" && 1 || null`
+      # — not an expression, so it was a non-empty literal on every platform and
+      # silently made the interop tests optional everywhere. Windows has no
+      # srt-live-transmit, and the 32-bit leg often has no i386 libsrt; every
+      # other leg must fail loudly rather than skip.
+      SRT_ALLOW_NO_INTEROP_TESTS: ${{ (matrix.os == 'windows' || matrix.extra_flags != '') && '1' || '' }}
       RUST_LOG: info
       RUST_BACKTRACE: 1
 
@@ -47,16 +52,33 @@ jobs:
     # The interop tests dlopen libsrt; point them at whatever the package
     # manager actually installed. `export` in a previous step would not
     # survive into the test step, so this goes through $GITHUB_ENV.
+    #
+    # The name pattern must stay flavour-agnostic: ubuntu's srt-tools pulls
+    # libsrt1.5-gnutls, whose SONAME is libsrt-gnutls.so.1.5 — matching only
+    # "libsrt.so" finds nothing on the very runner this step exists for.
     - name: locate libsrt
       run: |
         set -x
         if [ "${{ matrix.os }}" = "macos" ]; then
           lib="$(brew --prefix srt)/lib/libsrt.dylib"
+        elif [ -n "${{ matrix.extra_flags }}" ]; then
+          # a 32-bit test binary can only dlopen the i386 build, which ldconfig
+          # labels "(libc6)" where the host one is "(libc6,x86-64)"
+          lib="$(ldconfig -p | awk -F'=> ' '/libsrt[^ ]*\.so.*\(libc6\)/ {print $2; exit}')"
         else
-          lib="$(ldconfig -p | awk -F'=> ' '/libsrt\.so/ {print $2; exit}')"
+          lib="$(ldconfig -p | awk -F'=> ' '/libsrt[^ ]*\.so.*x86-64/ {print $2; exit}')"
         fi
-        # a miss is not fatal: the interop tests skip when libsrt is absent
-        if [ -n "$lib" ] && [ -e "$lib" ]; then echo "LIBSRT_PATH=$lib" >> "$GITHUB_ENV"; fi
+        if [ -n "$lib" ] && [ -e "$lib" ]; then
+          echo "LIBSRT_PATH=$lib" >> "$GITHUB_ENV"
+        elif [ -n "${SRT_ALLOW_NO_INTEROP_TESTS}" ]; then
+          echo "libsrt not found; interop tests will skip (allowed on this leg)"
+        else
+          # without this the interop tests skip and the build stays green with
+          # no libsrt coverage at all — the failure mode that hid the
+          # libsrt.so.1.5 SONAME change until a panic surfaced it
+          echo "::error::libsrt not found, so the interop tests would silently skip"
+          exit 1
+        fi
       if: matrix.os != 'windows'
     - name: Build
       run: cargo build ${{ matrix.extra_flags }} --tests --examples --verbose
