@@ -548,12 +548,10 @@ pub struct LossIterator<'a, I: Iterator<Item = (SeqNumber, SeqNumber)>> {
 struct WindowClassifier<'a> {
     front: Option<SeqNumber>,
     next_send: SeqNumber,
-    /// How a NAK behind the window front classifies when the data left the
-    /// buffer *unacknowledged* (abandoned, or lost to an app-level buffer
-    /// overrun). Answering with a DropRequest is only sanctioned when
-    /// TLPKTDROP was negotiated; otherwise nothing may be announced as
-    /// dropped.
-    stale: Loss,
+    /// How [`SeqRegion::Abandoned`] classifies: answering with a DropRequest
+    /// is only sanctioned when TLPKTDROP was negotiated, otherwise nothing may
+    /// be announced as dropped.
+    abandoned: Loss,
     /// Everything strictly below this was acknowledged, so a NAK naming it is
     /// answered with nothing at all — the data arrived. libsrt bounds its loss
     /// list to [m_iSndLastDataAck, m_iSndCurrSeqNo] for the same reason, and
@@ -590,33 +588,42 @@ impl WindowClassifier<'_> {
         extent
     }
 
+    /// Where a NAK'd sequence sits relative to the sender's state.
+    ///
+    /// Naming the regions is not decoration. `Acknowledged` and `Abandoned`
+    /// both sit *behind the buffer front* and were once handled by one
+    /// policy, which is how the sender came to announce DropRequests for data
+    /// the receiver had already acknowledged. As a closed set matched
+    /// exhaustively, a region cannot be folded into another by omission, and
+    /// adding one fails to compile until every caller decides what it means.
+    fn region(&self, cur: SeqNumber) -> SeqRegion {
+        if cur >= self.next_send {
+            return SeqRegion::Unsent;
+        }
+        match (self.front, self.acked_front) {
+            // inside the live window: the lost list decides per packet
+            (Some(front), _) if cur >= front => SeqRegion::Live,
+            // behind the front and below the acknowledged point: it arrived
+            (_, Some(acked)) if cur < acked => SeqRegion::Acknowledged,
+            // behind the front, never acknowledged: it left the buffer
+            _ => SeqRegion::Abandoned,
+        }
+    }
+
     /// One classified segment starting at `cur`: the `Loss` kind and how many
     /// sequences it covers. In-window segments are a single sequence (the
     /// lost list decides Added vs Ignored packet by packet); out-of-window
     /// segments extend to the nearest classification boundary.
-    /// How a sequence behind the window front classifies: acknowledged data is
-    /// ignored outright (it arrived), anything else left the buffer
-    /// unacknowledged and follows the `stale` policy.
-    fn behind_front(&self, cur: SeqNumber) -> Loss {
-        match self.acked_front {
-            Some(acked) if cur < acked => Loss::Ignored,
-            _ => self.stale,
-        }
-    }
-
     fn classify(&mut self, cur: SeqNumber, remaining: u32) -> (Loss, u32) {
         use Loss::*;
-        match (self.front, self.next_send) {
-            (_, next_send) if cur >= next_send => (Ignored, self.wholesale_extent(cur, remaining)),
-            (Some(front), _) if cur < front => (
-                self.behind_front(cur),
-                self.wholesale_extent(cur, remaining),
-            ),
-            (None, _) => (
-                self.behind_front(cur),
-                self.wholesale_extent(cur, remaining),
-            ),
-            (Some(_), _) => {
+        match self.region(cur) {
+            // nothing to retransmit and nothing to announce: either it never
+            // left, or it arrived
+            SeqRegion::Unsent | SeqRegion::Acknowledged => {
+                (Ignored, self.wholesale_extent(cur, remaining))
+            }
+            SeqRegion::Abandoned => (self.abandoned, self.wholesale_extent(cur, remaining)),
+            SeqRegion::Live => {
                 // a periodic NAK re-reporting a loss already on the list is
                 // not a new loss: only first insertions classify as Added
                 // (pktSndLossTotal counts unique packets)
@@ -630,6 +637,21 @@ impl WindowClassifier<'_> {
     }
 }
 
+/// Where a NAK'd sequence sits relative to the sender's state — see
+/// [`WindowClassifier::region`] for why these are named rather than implied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeqRegion {
+    /// Acknowledged: the data arrived.
+    Acknowledged,
+    /// Left the buffer unacknowledged — abandoned by the too-late drop, or
+    /// lost to an app-level buffer overrun. The peer may need told.
+    Abandoned,
+    /// Inside the live send window.
+    Live,
+    /// Not sent yet.
+    Unsent,
+}
+
 impl<'a, I> LossIterator<'a, I>
 where
     I: Iterator<Item = (SeqNumber, SeqNumber)>,
@@ -639,7 +661,7 @@ where
         WindowClassifier {
             front: self.buffer.front_packet(),
             next_send: self.buffer.next_send,
-            stale: if self.buffer.too_late_packet_drop {
+            abandoned: if self.buffer.too_late_packet_drop {
                 Dropped
             } else {
                 Ignored
@@ -1911,19 +1933,15 @@ mod verify {
         remaining: u32,
     ) -> (Loss, u32) {
         use Loss::*;
-        match (classifier.front, classifier.next_send) {
-            (_, next_send) if cur >= next_send => {
+        match classifier.region(cur) {
+            SeqRegion::Unsent | SeqRegion::Acknowledged => {
                 (Ignored, classifier.wholesale_extent(cur, remaining))
             }
-            (Some(front), _) if cur < front => (
-                classifier.behind_front(cur),
+            SeqRegion::Abandoned => (
+                classifier.abandoned,
                 classifier.wholesale_extent(cur, remaining),
             ),
-            (None, _) => (
-                classifier.behind_front(cur),
-                classifier.wholesale_extent(cur, remaining),
-            ),
-            (Some(_), _) => (Added, 1),
+            SeqRegion::Live => (Added, 1),
         }
     }
 
@@ -1945,7 +1963,7 @@ mod verify {
 
         let mut lost_list = BTreeSet::new();
         let cur = any_seq();
-        let stale = if kani::any() {
+        let abandoned = if kani::any() {
             Loss::Dropped
         } else {
             Loss::Ignored
@@ -1966,7 +1984,7 @@ mod verify {
         let classifier = WindowClassifier {
             front: Some(front),
             next_send,
-            stale,
+            abandoned,
             acked_front,
             lost_list: &mut lost_list,
         };
@@ -2012,7 +2030,7 @@ mod verify {
         let classifier = WindowClassifier {
             front: Some(front),
             next_send,
-            stale: Loss::Dropped,
+            abandoned: Loss::Dropped,
             acked_front,
             lost_list: &mut lost_list,
         };

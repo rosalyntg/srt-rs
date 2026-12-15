@@ -9,6 +9,32 @@ use derive_more::*;
 #[display(fmt = "{_0} bytes")]
 pub struct ByteCount(pub u64);
 
+/// The default segment size, i.e. the divisor that turns a buffer's byte size
+/// into a packet count (SRTO_MSS).
+pub const DEFAULT_SEGMENT_SIZE: u64 = 1500;
+
+/// How many packets each direction's buffer holds by default. libsrt uses one
+/// constant for both — `DEF_BUFFER_SIZE = 8192`, applied as
+/// `iSndBufSize(DEF_BUFFER_SIZE), iRcvBufSize(DEF_BUFFER_SIZE)`
+/// (socketconfig.h) — and so does srt-rs, derived here rather than written out
+/// twice. The send and receive defaults were once independent literals, and
+/// the send one was the *minimum legal receive buffer* copied into the wrong
+/// role: 32 packets, which left the sender shedding most of any real stream.
+pub const DEFAULT_BUFFER_PACKETS: u64 = 8192;
+
+/// The smallest receive buffer the protocol accepts: 32 packets
+/// (SRTO_RCVBUF's documented minimum). Named because it is a *floor on one
+/// direction*, not a size anything should default to — the distinction a bare
+/// `46592` in two files failed to carry.
+pub const MIN_RECV_BUFFER_PACKETS: u64 = 32;
+
+impl ByteCount {
+    /// A buffer sized in packets at the default segment size.
+    pub const fn from_packets(packets: u64) -> Self {
+        ByteCount(packets * DEFAULT_SEGMENT_SIZE)
+    }
+}
+
 impl From<ByteCount> for usize {
     fn from(value: ByteCount) -> Self {
         value.0 as usize

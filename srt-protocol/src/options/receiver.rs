@@ -92,7 +92,7 @@ impl Default for Receiver {
         Self {
             latency: Duration::from_millis(120),
             reorder_tolerance_max: PacketCount(0),
-            buffer_size: ByteCount(8192 * 1500),
+            buffer_size: ByteCount::from_packets(DEFAULT_BUFFER_PACKETS),
             nak_report: true,
             too_late_packet_drop: true,
             drift_tracer: false,
@@ -107,7 +107,7 @@ impl Validation for Receiver {
         use OptionsError::*;
         if self.latency > MAX_LATENCY {
             Err(LatencyOutOfRange(self.latency, MAX_LATENCY))
-        } else if self.buffer_size < ByteCount(46592) {
+        } else if self.buffer_size < ByteCount::from_packets(MIN_RECV_BUFFER_PACKETS) {
             Err(ReceiveBufferMin(self.buffer_size))
         } else {
             Ok(())

@@ -143,12 +143,7 @@ impl Default for Sender {
         Self {
             peer_latency: Duration::from_millis(120),
             drop_delay: SenderDropDelay::Extra(Duration::ZERO),
-            // libsrt defaults both directions to DEF_BUFFER_SIZE = 8192
-            // packets (socketconfig.h); 46592 is the *minimum legal receive
-            // buffer*, which at a 1500-byte segment is ~32 packets — far too
-            // few to keep a latency window in flight, so the sender's own
-            // too-late drop sheds most of any real stream.
-            buffer_size: ByteCount(8192 * 1500),
+            buffer_size: ByteCount::from_packets(DEFAULT_BUFFER_PACKETS),
             bandwidth: Default::default(),
             flow_control_window_size: PacketCount(25600),
             max_payload_size: PacketSize(1316),
