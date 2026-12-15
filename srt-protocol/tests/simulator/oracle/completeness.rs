@@ -110,7 +110,7 @@ pub(super) fn sender_drops_only_when_too_late(
         return;
     }
 
-    let window = (params.latency + params.latency / 4).max(Duration::from_secs(1));
+    let window = (params.send_latency + params.send_latency / 4).max(Duration::from_secs(1));
     // scheduling slack: the DropRequest is emitted on NAK arrival, not at drop time
     let slack = Duration::from_millis(100);
 
@@ -242,12 +242,12 @@ pub(super) fn no_drop_requests_without_tlpktdrop(
 /// regression with that shape in either configuration.
 pub(super) fn delivery_progress(params: &EnvelopeParams, ledger: &Ledger, report: &mut Report) {
     let watchdog = if params.too_late_packet_drop {
-        params.latency
-            + (params.latency + params.latency / 4).max(Duration::from_secs(1))
+        params.recv_latency
+            + (params.send_latency + params.send_latency / 4).max(Duration::from_secs(1))
             + params.latency_tolerance
             + params.quiescence_slack
     } else {
-        params.latency
+        params.recv_latency
             + params.latency_tolerance
             + params.quiescence_slack
             + 16 * params.mean_rtt_hint.max(Duration::from_secs(1))

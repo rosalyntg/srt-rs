@@ -84,6 +84,7 @@ fn do_run(seed: u64, count: usize, intensive_retransmission: bool) -> Summary {
 
     let oracle = Oracle::new(EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: DROP_RATE,

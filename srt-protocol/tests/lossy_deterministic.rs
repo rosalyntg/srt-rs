@@ -65,6 +65,7 @@ fn do_lossy_test(seed: u64, count: usize) {
     // collects soft breaches of the +300ms ceiling
     let oracle = Oracle::new(EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: DROP_RATE,
@@ -145,6 +146,7 @@ fn do_high_bandwidth_deterministic(seed: u64, count: usize) {
 
     let oracle = Oracle::new(EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: drop_rate,

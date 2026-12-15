@@ -56,7 +56,18 @@ pub struct EnvelopeParams {
     pub start: Instant,
     /// The receiver's effective TSBPD latency (negotiated: max of both sides'
     /// declarations — `hsv5.rs`; in the simulator both sides are built equal).
-    pub latency: Duration,
+    /// The latency the RECEIVER applies: release is gated on
+    /// `now >= instant_from(ts) + recv_tsbpd_latency`, so every
+    /// delivery-timing clause is judged against this one.
+    pub recv_latency: Duration,
+    /// The latency the SENDER applies: its too-late drop window and its close
+    /// deadline derive from `send_tsbpd_latency`.
+    ///
+    /// The two are equal whenever the handshake is clean, which is why one
+    /// field sufficed until a corrupted (unauthenticated) latency extension
+    /// left the sides on different contracts — at which point judging a
+    /// delivery against the sender's view reported the whole stream as early.
+    pub send_latency: Duration,
     /// Negotiated too-late packet drop (local AND peer-advertised).
     pub too_late_packet_drop: bool,
     /// Periodic NAK reports enabled (affects only documented latency terms).
@@ -98,13 +109,22 @@ pub struct EnvelopeParams {
 }
 
 impl EnvelopeParams {
-    pub fn new(settings: &ConnectionSettings, start: Instant, fault: FaultModel) -> Self {
+    /// Both sides' settings are required because the clauses judge different
+    /// quantities: delivery timing against what the receiver applies, drop and
+    /// close bounds against what the sender applies.
+    pub fn new(
+        sender: &ConnectionSettings,
+        receiver: &ConnectionSettings,
+        start: Instant,
+        fault: FaultModel,
+    ) -> Self {
         EnvelopeParams {
             start,
-            latency: settings.recv_tsbpd_latency.max(settings.send_tsbpd_latency),
-            too_late_packet_drop: settings.too_late_packet_drop,
-            nak_report: settings.nak_report,
-            encrypted: settings.cipher.is_some(),
+            recv_latency: receiver.recv_tsbpd_latency,
+            send_latency: sender.send_tsbpd_latency,
+            too_late_packet_drop: receiver.too_late_packet_drop,
+            nak_report: receiver.nak_report,
+            encrypted: receiver.cipher.is_some(),
             fault,
             latency_tolerance: Duration::from_millis(300),
             early_tolerance: Duration::from_millis(6),

@@ -63,6 +63,7 @@ fn do_long_uptime(seed: u64, count: usize) -> Report {
 
     let oracle = Oracle::new(EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: DROP_RATE,

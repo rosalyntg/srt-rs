@@ -58,6 +58,7 @@ fn sequence_rollover_lossless() {
     // lossless ⇒ COMP-3 demands exact in-order delivery, here across the wrap
     let oracle = Oracle::new(EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel::default(),
     ));
@@ -124,6 +125,7 @@ fn do_lossy_rollover(seed: u64, count: usize) {
 
     let oracle = Oracle::new(EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: LOSS_RATE,

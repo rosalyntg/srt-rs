@@ -13,10 +13,52 @@ use simulator::oracle::{Clause, EnvelopeParams, FaultModel, Oracle, Report, Side
 
 const LATENCY: Duration = Duration::from_millis(100);
 
+/// A corrupted handshake-extension latency field leaves the two sides on
+/// different contracts: the sender negotiates one latency, the receiver
+/// applies another, and nothing can detect it (the extension is
+/// unauthenticated — D23's class). LAT-1 must be judged against the latency
+/// the RECEIVER applies, since that is what gates release
+/// (`now >= instant_from(ts) + recv_tsbpd_latency`). Judging it against the
+/// sender's inflated view reported every delivery in the stream as early.
+#[test]
+fn asymmetric_latency_judges_lat_1_by_the_receivers_contract() {
+    let start = Instant::now();
+    let mut p = params(start, FaultModel::default());
+    // the sender believes 7.656s (a one-byte flip of a 1000ms field);
+    // the receiver still applies 1s and releases accordingly
+    p.send_latency = Duration::from_millis(7656);
+    p.recv_latency = LATENCY;
+    let mut oracle = Oracle::new(p);
+
+    let payload = Bytes::from_static(b"0");
+    oracle.on_app_send(start, &payload);
+    let packet = data_packet(100, b"0");
+    oracle.on_wire_packet(
+        Side::Sender,
+        start,
+        &packet,
+        WireFate::Delivered {
+            at: start + Duration::from_millis(1),
+        },
+    );
+    oracle.on_packet_ingested(Side::Receiver, &packet);
+    oracle.on_app_deliver(start + LATENCY, start, &payload);
+    oracle.on_app_send_closed(start + LATENCY);
+    oracle.on_closed(Side::Sender, start + LATENCY + Duration::from_millis(10));
+    oracle.on_closed(Side::Receiver, start + LATENCY + Duration::from_millis(20));
+
+    let report = oracle.finish(start + LATENCY + Duration::from_secs(1), &stats(), &stats());
+    assert!(
+        !hard_clauses(&report).contains(&Clause::Lat1),
+        "a delivery meeting the receiver's own latency must not read as early: {report:?}"
+    );
+}
+
 fn params(start: Instant, fault: FaultModel) -> EnvelopeParams {
     EnvelopeParams {
         start,
-        latency: LATENCY,
+        send_latency: LATENCY,
+        recv_latency: LATENCY,
         too_late_packet_drop: true,
         nak_report: true,
         encrypted: false,

@@ -72,6 +72,7 @@ fn do_not_enough_latency(seed: u64, packets: usize) -> Report {
 
     let oracle = Oracle::new(EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: LOSS_RATE,
@@ -163,6 +164,7 @@ fn do_bursty_loss(seed: u64, packets: usize) -> Report {
 
     let oracle = Oracle::new(EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: BASE_LOSS,
