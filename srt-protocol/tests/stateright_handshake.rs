@@ -28,6 +28,11 @@
 //!   (the only handshake timer; `CONN_TICK_TIME` in the DST's establish.rs)
 //!   and fire every pending side's tick, exactly as the io layers do.
 //!
+//! Delivery goes through the real wire format: each packet is serialized and
+//! re-parsed before the receiving machine sees it, so the model exercises
+//! `Packet::serialize`/`Packet::parse` on every hop instead of assuming they
+//! are mutually inverse (see the `WIRE` property below).
+//!
 //! Results are dispatched the way the real io does (srt-tokio
 //! `socket/{call,listen,rendezvous}.rs`): `SendPacket`/`Connected(Some)` go
 //! on the wire; a caller `Reject` is terminal for the caller **and its
@@ -100,6 +105,15 @@
 //!   cookie) and the cookie's threat model (it defends the listener against
 //!   spoofed/blind conclusions, not the caller), so it is documented rather
 //!   than asserted against.
+//! - `WIRE` (always): every delivered packet survives serialize→parse
+//!   unchanged. The model used to hand `Packet` *values* between the state
+//!   machines, which silently assumed the wire format round-trips; it now
+//!   serializes each packet and delivers what the parser returns, so a field
+//!   the serializer writes and the parser drops is a counterexample rather
+//!   than an invisible difference between the model and reality. Ground
+//!   truth: reverting the induction response's `key_size` parse (fixed with
+//!   the PBKEYLEN work) makes this property fail in ~6s with the offending
+//!   sent/received pair in the counterexample.
 //! - `GOAL` (eventually, liveness configs): both sides connect — or, in the
 //!   mismatch configuration, the caller terminates with
 //!   `Rejected(Core(BadSecret))`.
@@ -111,6 +125,7 @@
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
+    io::Cursor,
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -237,6 +252,9 @@ struct HsState {
     agreement_violation: Option<String>,
     /// A corrupted-cookie conclusion produced a connected listener.
     corrupted_accept: bool,
+    /// First wire round-trip failure: a packet this implementation produced
+    /// did not survive serialize→parse unchanged.
+    wire_violation: Option<String>,
     fingerprint: u64,
 }
 
@@ -249,7 +267,7 @@ impl HsState {
         // Debug output is within-run stable, which is all dedup needs; it
         // over-distinguishes (e.g. forked RNG positions) but never conflates.
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
             self.a,
             self.b,
             self.wire_to_a,
@@ -257,6 +275,7 @@ impl HsState {
             self.drops_remaining,
             self.agreement_violation,
             self.corrupted_accept,
+            self.wire_violation,
         )
         .hash(&mut h);
         self.fingerprint = h.finish();
@@ -521,6 +540,37 @@ impl HandshakeModel {
             },
             Side::B => caller_addr(),
         };
+        // What a real peer receives: the serialized bytes, re-parsed. Handing
+        // `Packet` *values* across (as this model used to) silently assumes the
+        // wire format round-trips — the assumption that hid an induction
+        // response advertising a PBKEYLEN the parser then dropped on the floor.
+        // Any packet the implementation emits that does not survive
+        // serialize→parse unchanged is a violation in its own right.
+        let delivered = {
+            let mut bytes = Vec::new();
+            entry.packet.serialize(&mut bytes);
+            match Packet::parse(&mut Cursor::new(&bytes), false) {
+                Ok(parsed) => {
+                    if parsed != entry.packet && s.wire_violation.is_none() {
+                        s.wire_violation = Some(format!(
+                            "wire round trip changed a packet:\n  sent:     {:?}\n  received: {:?}",
+                            entry.packet, parsed
+                        ));
+                    }
+                    parsed
+                }
+                Err(e) => {
+                    if s.wire_violation.is_none() {
+                        s.wire_violation = Some(format!(
+                            "a packet this implementation produced does not parse: {e:?}\n  packet: {:?}",
+                            entry.packet
+                        ));
+                    }
+                    entry.packet.clone()
+                }
+            }
+        };
+
         let now = s.now;
         let was_done = match to {
             Side::A => s.a.is_done(),
@@ -532,13 +582,13 @@ impl HandshakeModel {
         };
         let result = match peer {
             Peer::Caller(connect) => {
-                Some(connect.handle_packet(Ok((entry.packet.clone(), from)), now))
+                Some(connect.handle_packet(Ok((delivered.clone(), from)), now))
             }
             Peer::Listener(listen) => {
-                Some(listen.handle_packet(now, Ok((entry.packet.clone(), from))))
+                Some(listen.handle_packet(now, Ok((delivered.clone(), from))))
             }
             Peer::Rdv(rendezvous) => {
-                Some(rendezvous.handle_packet(Ok((entry.packet.clone(), from)), now))
+                Some(rendezvous.handle_packet(Ok((delivered.clone(), from)), now))
             }
             Peer::Done(_, handshake) => {
                 // a connected side still answers retransmitted handshakes
@@ -546,13 +596,13 @@ impl HandshakeModel {
                 if let Packet::Control(ControlPacket {
                     control_type: ControlTypes::Handshake(hs),
                     ..
-                }) = &entry.packet
+                }) = &delivered
                 {
                     handshake.handle_handshake(hs.clone()).map(|control_type| {
                         ConnectionResult::SendPacket((
                             Packet::Control(ControlPacket {
                                 control_type,
-                                ..entry.packet.control().unwrap().clone()
+                                ..delivered.control().unwrap().clone()
                             }),
                             from,
                         ))
@@ -666,6 +716,7 @@ impl Model for HandshakeModel {
             drops_remaining: self.max_drops,
             agreement_violation: None,
             corrupted_accept: false,
+            wire_violation: None,
             fingerprint: 0,
         };
         // t=0: the io layers fire the first tick immediately (establish.rs
@@ -754,6 +805,10 @@ impl Model for HandshakeModel {
             "connected sides agree on the negotiated contract",
             |_, s| s.agreement_violation.is_none(),
         )];
+        properties.push(Property::<Self>::always(
+            "every packet survives the wire round trip unchanged",
+            |_, s| s.wire_violation.is_none(),
+        ));
         if self.corrupt_cookie {
             properties.push(Property::<Self>::always(
                 "a corrupted-cookie handshake never connects the listener",
@@ -804,6 +859,7 @@ struct RunResult {
     agreement_ce: Option<String>,
     cookie_ce: Option<String>,
     liveness_ce: Option<String>,
+    wire_ce: Option<String>,
     states: usize,
 }
 
@@ -816,6 +872,18 @@ fn run(model: HandshakeModel, label: &str) -> RunResult {
     let agreement_ce = checker
         .discovery("connected sides agree on the negotiated contract")
         .map(summarize);
+    // the trace alone would not say *what* differed, so the offending
+    // sent/received pair is appended from the final state
+    let wire_ce = checker
+        .discovery("every packet survives the wire round trip unchanged")
+        .map(|path| {
+            let detail = path
+                .last_state()
+                .wire_violation
+                .clone()
+                .unwrap_or_else(|| "<no detail recorded>".into());
+            format!("{detail}\n{}", summarize(path))
+        });
     let cookie_ce = if corrupt {
         checker
             .discovery("a corrupted-cookie handshake never connects the listener")
@@ -832,18 +900,20 @@ fn run(model: HandshakeModel, label: &str) -> RunResult {
     };
     println!(
         "[{label}] states={} unique={} max_depth={} wall={elapsed:.2?} \
-         agreement_ce={} cookie_ce={} liveness_ce={}",
+         agreement_ce={} cookie_ce={} liveness_ce={} wire_ce={}",
         checker.state_count(),
         checker.unique_state_count(),
         checker.max_depth(),
         agreement_ce.is_some(),
         cookie_ce.is_some(),
         liveness_ce.is_some(),
+        wire_ce.is_some(),
     );
     RunResult {
         agreement_ce,
         cookie_ce,
         liveness_ce,
+        wire_ce,
         states: checker.state_count(),
     }
 }
@@ -865,6 +935,9 @@ fn fast_liveness(mode: Mode, crypto: CryptoCfg, horizon_ms: u64, drops: u8) -> H
 fn assert_clean(result: &RunResult) {
     if let Some(t) = &result.agreement_ce {
         panic!("agreement violated:\n{t}");
+    }
+    if let Some(t) = &result.wire_ce {
+        panic!("a packet did not survive the wire round trip:\n{t}");
     }
     if let Some(t) = &result.cookie_ce {
         panic!("corrupted-cookie conclusion was accepted:\n{t}");
