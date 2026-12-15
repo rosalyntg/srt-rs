@@ -279,7 +279,7 @@ impl SrtEpoll {
                                     ReadyPendingError::Pending,
                                     *flags,
                                 )),
-                                SocketData::Accepting(_) => todo!(),
+                                SocketData::Accepting(..) => todo!(),
                                 SocketData::InvalidIntermediateState
                                 | SocketData::Closed
                                 | SocketData::Initialized(_, _, _)

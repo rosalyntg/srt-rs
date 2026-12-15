@@ -74,9 +74,24 @@ fn main() {
     // landed on <target>/<profile>/build and the link failed with
     // "unable to find library -lsrt_c". Walk up to `build` instead, which is
     // correct under either layout.
-    let mut path = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let mut path = out_dir.clone();
     while path.file_name().and_then(|name| name.to_str()) != Some("build") && path.pop() {}
-    path.pop();
+    // `pop` walked to the filesystem root without finding `build`: the layout
+    // changed again. Fall back to the old fixed-depth guess rather than
+    // emitting a link search path of "/" or "".
+    if path.file_name().and_then(|name| name.to_str()) != Some("build") {
+        println!(
+            "cargo:warning=no `build` component in OUT_DIR ({}) — falling back to a fixed depth",
+            out_dir.display()
+        );
+        path = out_dir.clone();
+        path.pop();
+        path.pop();
+        path.pop();
+    } else {
+        path.pop();
+    }
     // srt-c is a build-dependency here, which does not cause its cdylib to be
     // uplifted into <target>/<profile>; `cargo build -p srt-c` does. Say so
     // here rather than leaving a bare "unable to find library -lsrt_c".

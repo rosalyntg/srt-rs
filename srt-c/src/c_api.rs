@@ -1008,7 +1008,7 @@ pub extern "C" fn srt_getsockstate(sock: SRTSOCKET) -> SRT_SOCKSTATUS {
         SocketData::Established(_, _) => SRTS_CONNECTED,
         SocketData::Listening(_, _, _, _) => SRTS_LISTENING,
         SocketData::ConnectFailed(_) => SRTS_BROKEN,
-        SocketData::Accepting(_) => SRTS_LISTENING,
+        SocketData::Accepting(..) => SRTS_LISTENING,
         SocketData::InvalidIntermediateState => SRTS_BROKEN,
         SocketData::Closed => SRTS_CLOSED,
     }
