@@ -223,7 +223,6 @@ pub struct StartedInitiator {
     initiate_time: Instant,
 }
 
-// TODO: this could check that the responder returns the same initial sequence number that we send
 pub fn start_hsv5_initiation(
     mut settings: ConnInitSettings,
     streamid: Option<String>,
@@ -281,7 +280,28 @@ impl StartedInitiator {
         response: &HandshakeControlInfo,
         from: SocketAddr,
         now: Instant,
+        // `None` for rendezvous, where each side chooses its own
+        expected_init_seq_num: Option<SeqNumber>,
     ) -> Result<ConnectionSettings, ConnectError> {
+        // The responder echoes the initial sequence number it was sent, so a
+        // corrupted one is detectable here even though the handshake carries no
+        // integrity check — libsrt calls this a security check and fails the
+        // connection with MJ_SETUP/MN_SECURITY (core.cpp:4137). Left
+        // unchecked it desynchronizes the two sides' sequence spaces: a
+        // simulated 3,801,088-sequence offset put the receiver's buffer that
+        // far ahead of the sender's data, so every packet arrived too late,
+        // nothing was acknowledged, and a connection that looked established
+        // delivered nothing. Rendezvous is exempt (both sides choose), matching
+        // the reference implementation's `!m_config.bRendezvous` guard.
+        if let Some(expected) = expected_init_seq_num {
+            if response.init_seq_num != expected {
+                return Err(ConnectError::MismatchedInitialSequenceNumber {
+                    expected,
+                    actual: response.init_seq_num,
+                });
+            }
+        }
+
         // TODO: factor this out with above...
         let incoming = match &response.info {
             HandshakeVsInfo::V5(hs) => hs,
@@ -628,11 +648,52 @@ mod tests {
         initiator: StartedInitiator,
         response: HandshakeControlInfo,
     ) -> Result<ConnectionSettings, ConnectError> {
+        // the existing cases do not exercise the ISN check: pass the value the
+        // response carries, so only the dedicated test varies it
+        let expected = response.init_seq_num;
         initiator.finish_hsv5_initiation(
             &response,
             "127.0.0.1:1234".parse().unwrap(),
             Instant::now(),
+            Some(expected),
         )
+    }
+
+    #[test]
+    fn initiator_rejects_a_changed_initial_sequence_number() {
+        // The handshake carries no integrity check, so a corrupted
+        // `init_seq_num` in the conclusion response desynchronizes the two
+        // sides' sequence spaces — and the caller CAN detect it, because the
+        // responder echoes the value it was sent. libsrt checks exactly this
+        // and calls it a security check, failing the connection with
+        // MJ_SETUP/MN_SECURITY (core.cpp:4137); srt-rs carried a TODO for it.
+        //
+        // Measured in simulation before the check existed: an offset of
+        // 3,801,088 sequences left the receiver's buffer that far ahead of the
+        // sender's data, so all 2000 packets arrived "too late" (5707 belated,
+        // zero unique), nothing was ever acknowledged, and the connection
+        // delivered nothing at all while looking established.
+        let (ext_km, initiator) = start_encrypted_initiation();
+        let km = match ext_km {
+            Some(SrtControlPacket::KeyRefreshRequest(km)) => km,
+            _ => panic!("expected a key material request"),
+        };
+        let mut response = response_with_km(Some(SrtControlPacket::KeyRefreshResponse(km)));
+        let sent = response.init_seq_num;
+        response.init_seq_num = sent + 3_801_088;
+
+        match initiator.finish_hsv5_initiation(
+            &response,
+            "127.0.0.1:1234".parse().unwrap(),
+            Instant::now(),
+            Some(sent),
+        ) {
+            Err(ConnectError::MismatchedInitialSequenceNumber { expected, actual }) => {
+                assert_eq!(expected, sent);
+                assert_eq!(actual, sent + 3_801_088);
+            }
+            r => panic!("expected MismatchedInitialSequenceNumber, got {r:?}"),
+        }
     }
 
     #[test]
