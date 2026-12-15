@@ -39,6 +39,11 @@ pub struct SendBuffer {
     max_buffer_size: usize,
     buffer_len_bytes: usize, // Invariant: buffer_len_bytes = sum of wire sizes of buffer
     next_send: SeqNumber,
+    /// Everything strictly below this has been acknowledged. The buffer front
+    /// alone cannot say so — it also advances when a packet is abandoned — and
+    /// the two cases classify a stale NAK differently (see
+    /// [`WindowClassifier::classify`]).
+    acked_front: Option<SeqNumber>,
     next_full_ack: FullAckSeqNumber,
     // 1) Sender's Loss List: The sender's loss list is used to store the
     //    sequence numbers of the lost packets fed back by the receiver
@@ -72,6 +77,7 @@ impl SendBuffer {
             buffer: VecDeque::new(),
             buffer_len_bytes: 0,
             next_send: settings.init_seq_num,
+            acked_front: None,
             next_full_ack: FullAckSeqNumber::INITIAL,
             lost_list: BTreeSet::new(),
             flow_window_size: settings.max_flow_size.0 as usize,
@@ -171,6 +177,13 @@ impl SendBuffer {
                 next,
             });
         }
+
+        self.acked_front = Some(match self.acked_front {
+            // ACKs can arrive out of order on a lossy link; the acknowledged
+            // point only ever moves forward
+            Some(previous) if previous > ack_number => previous,
+            _ => ack_number,
+        });
 
         if let Some(rtt) = rtt {
             // untrusted wire input: see Rtt::clamped
@@ -376,6 +389,17 @@ impl SendBuffer {
             .filter(|p| ts_now > p.packet.timestamp + latency_window)?
             .packet;
 
+        if std::env::var("DUMP_DROP").is_ok() {
+            eprintln!(
+                "DROP front seq={:?} msg={:?} ts={:?} ts_now={:?} age={:?} window={:?}",
+                front.seq_number,
+                front.message_number,
+                front.timestamp,
+                ts_now,
+                ts_now - front.timestamp,
+                latency_window,
+            );
+        }
         let first = front.seq_number;
         let mut last = first;
         let mut message = front.message_number;
@@ -524,12 +548,17 @@ pub struct LossIterator<'a, I: Iterator<Item = (SeqNumber, SeqNumber)>> {
 struct WindowClassifier<'a> {
     front: Option<SeqNumber>,
     next_send: SeqNumber,
-    /// How a NAK behind the window front classifies: a stale NAK refers to
-    /// data no longer held (acknowledged, or lost to an app-level buffer
+    /// How a NAK behind the window front classifies when the data left the
+    /// buffer *unacknowledged* (abandoned, or lost to an app-level buffer
     /// overrun). Answering with a DropRequest is only sanctioned when
     /// TLPKTDROP was negotiated; otherwise nothing may be announced as
     /// dropped.
     stale: Loss,
+    /// Everything strictly below this was acknowledged, so a NAK naming it is
+    /// answered with nothing at all — the data arrived. libsrt bounds its loss
+    /// list to [m_iSndLastDataAck, m_iSndCurrSeqNo] for the same reason, and
+    /// emits drop requests only from its too-late machinery.
+    acked_front: Option<SeqNumber>,
     lost_list: &'a mut BTreeSet<SeqNumber>,
 }
 
@@ -565,12 +594,28 @@ impl WindowClassifier<'_> {
     /// sequences it covers. In-window segments are a single sequence (the
     /// lost list decides Added vs Ignored packet by packet); out-of-window
     /// segments extend to the nearest classification boundary.
+    /// How a sequence behind the window front classifies: acknowledged data is
+    /// ignored outright (it arrived), anything else left the buffer
+    /// unacknowledged and follows the `stale` policy.
+    fn behind_front(&self, cur: SeqNumber) -> Loss {
+        match self.acked_front {
+            Some(acked) if cur < acked => Loss::Ignored,
+            _ => self.stale,
+        }
+    }
+
     fn classify(&mut self, cur: SeqNumber, remaining: u32) -> (Loss, u32) {
         use Loss::*;
         match (self.front, self.next_send) {
             (_, next_send) if cur >= next_send => (Ignored, self.wholesale_extent(cur, remaining)),
-            (Some(front), _) if cur < front => (self.stale, self.wholesale_extent(cur, remaining)),
-            (None, _) => (self.stale, self.wholesale_extent(cur, remaining)),
+            (Some(front), _) if cur < front => (
+                self.behind_front(cur),
+                self.wholesale_extent(cur, remaining),
+            ),
+            (None, _) => (
+                self.behind_front(cur),
+                self.wholesale_extent(cur, remaining),
+            ),
             (Some(_), _) => {
                 // a periodic NAK re-reporting a loss already on the list is
                 // not a new loss: only first insertions classify as Added
@@ -599,6 +644,7 @@ where
             } else {
                 Ignored
             },
+            acked_front: self.buffer.acked_front,
             lost_list: &mut self.buffer.lost_list,
         }
         .classify(cur, remaining)
@@ -969,7 +1015,10 @@ mod test {
         assert_eq!(
             results,
             vec![
-                (Dropped, SeqNumber(2)..SeqNumber(5)),
+                // 2..5 was acknowledged (ack through 5), so it is ignored, not
+                // announced as dropped — see
+                // `nak_for_acknowledged_data_is_ignored_not_dropped`
+                (Ignored, SeqNumber(2)..SeqNumber(5)),
                 (Added, SeqNumber(5)..SeqNumber(9)),
                 (Ignored, SeqNumber(9)..SeqNumber(13)),
             ]
@@ -982,8 +1031,9 @@ mod test {
         assert_eq!(
             results,
             vec![
-                (Dropped, SeqNumber(2)..SeqNumber(5)),
-                (Ignored, SeqNumber(5)..SeqNumber(13)),
+                // acknowledged, so Ignored — and now it coalesces with the
+                // already-on-the-loss-list tail into one run
+                (Ignored, SeqNumber(2)..SeqNumber(13)),
             ]
         );
 
@@ -1005,7 +1055,8 @@ mod test {
             .map(|s| {
                 let seq = SeqNumber(s);
                 let loss = if s < 5 {
-                    Dropped
+                    // acknowledged: ignored, not dropped
+                    Ignored
                 } else if s < 9 {
                     Added
                 } else {
@@ -1093,6 +1144,42 @@ mod test {
             ),
             "RTO retransmission wedged on the evicted packet's stale entry: {actions:?}"
         );
+    }
+
+    #[test]
+    fn nak_for_acknowledged_data_is_ignored_not_dropped() {
+        // A NAK behind the buffer front can mean two different things, and the
+        // sender must not conflate them: data that was ACKNOWLEDGED (it
+        // arrived — there is nothing to drop and nothing to retransmit) versus
+        // data that left the buffer unacknowledged. libsrt ignores the former
+        // outright: CSndLossList::insert bounds inserts to
+        // [m_iSndLastDataAck, m_iSndCurrSeqNo], and drop requests come only
+        // from its too-late machinery, never from NAK handling. srt-rs
+        // answered an acknowledged sequence with a DropRequest whenever
+        // TLPKTDROP was negotiated, telling the receiver to abandon packets it
+        // had already delivered — visible in simulation as DropRequests
+        // covering sends barely 40ms old.
+        let mut settings = new_settings();
+        settings.too_late_packet_drop = true;
+        let mut buffer = SendBuffer::new(&settings);
+        for n in 0..4 {
+            let _ = buffer.push_data(test_data_packet(n, false));
+        }
+        let _ = buffer.next_snd_actions(TimeStamp::MIN, 4, false).count();
+        buffer
+            .update_largest_acked_seq_number(SeqNumber(2), None, None)
+            .unwrap();
+
+        // 0 and 1 are acknowledged; a duplicated or stale NAK naming them must
+        // not be announced as dropped even with TLPKTDROP on
+        for (loss, range) in buffer.add_to_loss_list([SeqNumber(0), SeqNumber(1)].iter().collect())
+        {
+            assert_eq!(
+                loss,
+                Loss::Ignored,
+                "a NAK for acknowledged data must be ignored, not dropped: {range:?}"
+            );
+        }
     }
 
     #[test]
@@ -1399,7 +1486,12 @@ mod test {
         assert_eq!(
             loss,
             vec![
-                (Dropped, SeqNumber(0)..SeqNumber(1)),
+                // seq 0 was acknowledged by the ACK above, so the NAK naming it
+                // is ignored rather than announced as dropped — this assertion
+                // read `Dropped` while the sender conflated "acknowledged" with
+                // "abandoned" (libsrt bounds its loss list below by
+                // m_iSndLastDataAck and never drops from NAK handling)
+                (Ignored, SeqNumber(0)..SeqNumber(1)),
                 (Added, SeqNumber(1)..SeqNumber(3)),
                 (Ignored, SeqNumber(3)..SeqNumber(4)),
             ]
@@ -1824,11 +1916,11 @@ mod verify {
                 (Ignored, classifier.wholesale_extent(cur, remaining))
             }
             (Some(front), _) if cur < front => (
-                classifier.stale,
+                classifier.behind_front(cur),
                 classifier.wholesale_extent(cur, remaining),
             ),
             (None, _) => (
-                classifier.stale,
+                classifier.behind_front(cur),
                 classifier.wholesale_extent(cur, remaining),
             ),
             (Some(_), _) => (Added, 1),
@@ -1861,10 +1953,21 @@ mod verify {
         let remaining: u32 = kani::any();
         kani::assume(remaining >= 1 && remaining <= SeqNumber::MAX_DIFF);
 
+        // the acknowledged point is at or behind the front (the front advances
+        // past acknowledged data), and may be unset before the first ACK
+        let acked_front: Option<SeqNumber> = if kani::any() {
+            let acked = any_seq();
+            kani::assume(acked <= front);
+            Some(acked)
+        } else {
+            None
+        };
+
         let classifier = WindowClassifier {
             front: Some(front),
             next_send,
             stale,
+            acked_front,
             lost_list: &mut lost_list,
         };
         let (loss, extent) = classify_shadow(&classifier, cur, remaining);
@@ -1898,10 +2001,19 @@ mod verify {
         let span: u32 = kani::any();
         kani::assume(span >= 1 && span <= SeqNumber::MAX_DIFF);
 
+        let acked_front: Option<SeqNumber> = if kani::any() {
+            let acked = any_seq();
+            kani::assume(acked <= front);
+            Some(acked)
+        } else {
+            None
+        };
+
         let classifier = WindowClassifier {
             front: Some(front),
             next_send,
             stale: Loss::Dropped,
+            acked_front,
             lost_list: &mut lost_list,
         };
 

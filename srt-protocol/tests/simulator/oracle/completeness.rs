@@ -117,8 +117,8 @@ pub(super) fn sender_drops_only_when_too_late(
     for request in &ledger.drop_requests {
         for send_index in ledger.send_indices_in_seq_range(request.range) {
             let send = &ledger.sends[send_index];
-            let age = request.at.saturating_duration_since(send.at) + slack;
-            if age < window {
+            let age = request.at.saturating_duration_since(send.at);
+            if age + slack < window {
                 report.violation(
                     Grade::Soft,
                     Clause::Comp2,
