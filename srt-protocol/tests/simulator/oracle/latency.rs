@@ -39,7 +39,7 @@ pub(super) fn never_delivered_early(
     report: &mut Report,
 ) {
     let actual = at.saturating_duration_since(send_at);
-    let floor = params.latency.saturating_sub(params.early_tolerance);
+    let floor = params.recv_latency.saturating_sub(params.early_tolerance);
     if actual < floor {
         report.violation(
             Grade::Hard,
@@ -71,7 +71,7 @@ pub(super) fn delivered_close_to_on_time(
     report: &mut Report,
 ) {
     let actual = at.saturating_duration_since(send_at);
-    let ceiling = params.latency + params.latency_tolerance;
+    let ceiling = params.recv_latency + params.latency_tolerance;
     if actual > ceiling {
         report.violation(
             Grade::Soft,

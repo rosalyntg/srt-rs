@@ -127,6 +127,11 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     // telling the receiver to abandon packets that had arrived; the stream
     // stagnated for 1434 consecutive sends
     do_full_lifecycle(854232238536033180, 2000, Crypto::Gcm, Net::DupCorrupt);
+    // a one-byte flip of the HSRESP's 16-bit latency field (1000ms = 0x03E8 ->
+    // 7656ms = 0x1DE8) left the two sides on different latency contracts; the
+    // envelope judged delivery against the sender's inflated view and reported
+    // all 1995 deliveries as early
+    do_full_lifecycle(12415707323260571063, 2000, Crypto::Gcm, Net::DupCorrupt);
 }
 
 /// Seeds the soak campaign found that still fail: pinned so they stay
@@ -134,23 +139,15 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
 /// block unrelated work. Run with `--ignored`; see `full_lifecycle_soak` for
 /// how they were found.
 ///
-/// Both COMP-5 stagnation seeds are fixed and now gate above: one by the
-/// send-buffer default, one by the stale-NAK classification.
-/// - `12415707323260571063` — a LAT-1 storm: every one of ~1995 deliveries
-///   reported "before the latency floor 7.614169278s" while delivery runs
-///   1.015s after send. A 7.6s floor is impossible for this configuration,
-///   which points at a corrupted latency field in the handshake extension
-///   (unauthenticated, exactly like D23's salt) leaving the two sides on
-///   different latency contracts. Likely an envelope-scope question rather
-///   than a production defect: the oracle derives its floor from a value the
-///   receiver never agreed to.
+/// Three of the campaign's four findings are fixed and now gate above — the
+/// two COMP-5 stagnations (send-buffer default, stale-NAK classification) and
+/// the LAT-1 storm (the envelope's own latency attribution). What remains:
+///
 /// - `6429571807466601022` — the stream delivers nothing at all
-///   ("received 0 packets, expected > 21"); probably the same wedge taken to
-///   its limit.
+///   ("received 0 packets, expected > 21").
 #[test]
 #[ignore = "known open findings from the soak campaign; see the doc comment"]
 fn full_lifecycle_known_open_findings() {
-    do_full_lifecycle(12415707323260571063, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(6429571807466601022, 2000, Crypto::Gcm, Net::DupCorrupt);
 }
 
@@ -418,6 +415,7 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
     let rtt = sender.settings().rtt;
     let mut params = EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: BASE_LOSS,
@@ -599,6 +597,7 @@ fn do_deep_tail_rekey(seed: u64, packets: usize, crypto: Crypto) -> Report {
     let rtt = sender.settings().rtt;
     let mut params = EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: 0.04,
@@ -711,6 +710,7 @@ fn do_tlpktdrop_off(seed: u64, packets: usize) -> Report {
     let rtt = sender.settings().rtt;
     let mut params = EnvelopeParams::new(
         sender.settings(),
+        receiver.settings(),
         start,
         FaultModel {
             loss_rate: 0.04,

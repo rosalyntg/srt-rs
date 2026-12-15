@@ -42,7 +42,7 @@ pub(super) fn closes_within_bound(params: &EnvelopeParams, ledger: &Ledger, repo
         None => return, // stream never closed; clause not applicable
     };
 
-    let sender_bound = data_end + 2 * params.latency + params.quiescence_slack;
+    let sender_bound = data_end + 2 * params.send_latency + params.quiescence_slack;
     match ledger.closed_at.get(Side::Sender) {
         None => report.violation(
             Grade::Hard,
@@ -65,7 +65,7 @@ pub(super) fn closes_within_bound(params: &EnvelopeParams, ledger: &Ledger, repo
 
     let via_shutdown = ledger
         .shutdown_delivered_at
-        .map(|at| at + 2 * params.latency);
+        .map(|at| at + 2 * params.send_latency);
     let via_idle_timeout = ledger
         .closed_at
         .sender
