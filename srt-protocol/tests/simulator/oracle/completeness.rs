@@ -291,11 +291,31 @@ pub(super) fn delivery_progress(params: &EnvelopeParams, ledger: &Ledger, report
     // is deliberately generous (correlated-loss bursts span dozens of
     // packets, not hundreds). Lossless runs are COMP-3's business.
     if !params.fault.lossless() {
+        // A send whose play time falls at or after the receiver's close was
+        // never deliverable: TSBPD holds it until `instant_from(ts) + latency`,
+        // and a closing connection does not wait. libsrt is identical —
+        // `receiveMessage` on a broken or closing connection reads "just for
+        // formality", gating on `isRcvDataReady(steady_clock::now())`, so data
+        // whose time has not come is never returned and the application gets
+        // connection-lost instead (core.cpp:7492-7500). Counting that tail as
+        // stagnation reported a wedge for a connection that simply closed on
+        // time; a genuine wedge still shows, since its run extends far beyond
+        // one latency window (the two this clause caught ran 1433 and 211 sends
+        // against a 500-send window) and interior runs are untouched.
+        let undeliverable_from = ledger.closed_at.receiver.map(|closed| {
+            closed
+                .checked_sub(params.recv_latency)
+                .unwrap_or(params.start)
+        });
+        let deliverable = |send: &crate::simulator::oracle::ledger::SendRecord| {
+            undeliverable_from.is_none_or(|cutoff| send.at < cutoff)
+        };
+
         let longest_run = ledger
             .sends
             .iter()
             .fold((0usize, 0usize), |(longest, current), send| {
-                if send.delivered_at.is_none() {
+                if send.delivered_at.is_none() && deliverable(send) {
                     (longest.max(current + 1), current + 1)
                 } else {
                     (longest, 0)

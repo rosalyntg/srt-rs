@@ -111,6 +111,48 @@ fn phantom_drop_requests_do_not_break_conservation() {
     );
 }
 
+/// A tail still inside its TSBPD window when the connection closes is not
+/// stagnation: libsrt discards it too. `receiveMessage` on a broken or closing
+/// connection reads "just for formality" — it gates on
+/// `isRcvDataReady(steady_clock::now())`, which respects play time, so data
+/// whose time has not come is never returned and the application gets
+/// connection-lost instead (core.cpp:7492-7500).
+#[test]
+fn tail_inside_the_tsbpd_window_at_close_is_not_stagnation() {
+    let start = Instant::now();
+    let mut oracle = Oracle::new(params(start, lossy()));
+    let mut now = start;
+    // 200 sends 2ms apart; everything older than one latency is delivered, and
+    // the final window's worth is still pending when the connection closes
+    for i in 0..200u32 {
+        now = start + Duration::from_millis(u64::from(i) * 2);
+        let payload = i.to_string().into_bytes();
+        oracle.on_app_send(now, &Bytes::copy_from_slice(&payload));
+        let packet = data_packet(100 + i, &payload);
+        oracle.on_wire_packet(
+            Side::Sender,
+            now,
+            &packet,
+            WireFate::Delivered {
+                at: now + Duration::from_millis(1),
+            },
+        );
+        oracle.on_packet_ingested(Side::Receiver, &packet);
+        if now + LATENCY <= start + Duration::from_millis(300) {
+            oracle.on_app_deliver(now + LATENCY, now, &Bytes::copy_from_slice(&payload));
+        }
+    }
+    oracle.on_app_send_closed(now);
+    oracle.on_closed(Side::Sender, start + Duration::from_millis(300));
+    oracle.on_closed(Side::Receiver, start + Duration::from_millis(300));
+
+    let report = oracle.finish(start + Duration::from_millis(400), &stats(), &stats());
+    assert!(
+        !hard_clauses(&report).contains(&Clause::Comp5),
+        "an undelivered tail inside the TSBPD window at close is sanctioned: {report:?}"
+    );
+}
+
 fn params(start: Instant, fault: FaultModel) -> EnvelopeParams {
     EnvelopeParams {
         start,
