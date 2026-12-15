@@ -69,7 +69,10 @@ pub enum SocketData {
     ),
     ConnectFailed(io::Error),
 
-    Accepting(Option<KeySettings>),
+    /// A pending access-control socket: the key settings built so far, plus a
+    /// PBKEYLEN that arrived before SRTO_PASSPHRASE (libsrt records the key
+    /// length whatever the order the two options are set in).
+    Accepting(Option<KeySettings>, Option<KeySize>),
 
     InvalidIntermediateState,
     Closed,
@@ -187,7 +190,7 @@ impl SocketData {
             None => return Err(SrtError::new(SRT_EINVPARAM, "optval was null")),
         };
 
-        if let SocketData::Accepting(ref mut params) = self {
+        if let SocketData::Accepting(ref mut params, ref mut pending_key_size) = self {
             match opt {
                 SRTO_PASSPHRASE => {
                     *params = Some(KeySettings {
@@ -196,6 +199,7 @@ impl SocketData {
                         key_size: params
                             .as_ref()
                             .map(|p| p.key_size)
+                            .or(*pending_key_size)
                             .unwrap_or(KeySize::Unspecified),
                     })
                 }
@@ -204,12 +208,12 @@ impl SocketData {
                         .try_into()
                         .map_err(|_| SRT_EINVPARAM)?;
                     let key_size = KeySize::try_from(len).map_err(|_| SRT_EINVPARAM)?;
-                    if let Some(params) = params {
-                        params.key_size = key_size;
-                    } else {
-                        // a key size without a passphrase keys nothing; libsrt
-                        // likewise just records it
-                        warn!("SRTO_PBKEYLEN set before SRTO_PASSPHRASE, ignoring");
+                    // libsrt records PBKEYLEN whatever the order, so a
+                    // passphrase set afterwards must inherit it rather than
+                    // silently resetting to the default
+                    match params {
+                        Some(params) => params.key_size = key_size,
+                        None => *pending_key_size = Some(key_size),
                     }
                 }
                 SRTO_RCVLATENCY => {
@@ -461,7 +465,7 @@ impl SocketData {
             let task = TOKIO_RUNTIME.spawn(async move {
                 let incoming_stream = incoming.incoming();
                 while let Some(req) = incoming_stream.next().await {
-                    let new_sock = insert_socket(SocketData::Accepting(None));
+                    let new_sock = insert_socket(SocketData::Accepting(None, None));
 
                     // get latest opts--callback may be changed at any point
                     let opts = {
@@ -507,7 +511,7 @@ impl SocketData {
                     let new_sock_entry = get_sock(new_sock).expect("socket closed in a weird way?");
                     let key_settings = {
                         let mut l = new_sock_entry.lock().unwrap();
-                        if let SocketData::Accepting(ref mut key_settings) = *l {
+                        if let SocketData::Accepting(ref mut key_settings, _) = *l {
                             key_settings.take()
                         } else {
                             // uhh definitely strange
