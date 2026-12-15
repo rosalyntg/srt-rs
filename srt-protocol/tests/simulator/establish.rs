@@ -34,6 +34,22 @@ use super::{
 };
 
 const CONN_TICK_TIME: Duration = Duration::from_millis(100);
+/// The io layer's default `connect.timeout` (srt-tokio `socket/call.rs`).
+/// Without a timeout a caller retries forever at the protocol layer, which is
+/// correct — `Connect` has no internal deadline by design — but it is not what
+/// the composed system does, and the difference matters: corruption of an
+/// induction response's SYN cookie makes the caller echo a cookie the listener
+/// will ignore for as long as it is offered (listen.rs drops a mismatched
+/// conclusion silently, as it must — answering one is an amplification
+/// vector). Production escapes by giving up and reconnecting, which draws a
+/// fresh cookie; a harness without the timeout just spins until TIME_LIMIT.
+///
+/// It is a parameter rather than a constant because it is a parameter in
+/// production too, and a workload whose link is slower than the default would
+/// otherwise abandon every attempt before the handshake could finish.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Backstop for a harness bug, not a protocol deadline: each attempt is capped
+/// by CONNECT_TIMEOUT, so reaching this means `establish` itself is stuck.
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct EstablishedPair {
@@ -56,6 +72,16 @@ enum Entity {
 }
 
 impl Entity {
+    /// What this side is, and for a pending side what it is waiting for.
+    fn describe(&self) -> String {
+        match self {
+            Entity::PendingCaller(connect, _) => format!("{connect:?}"),
+            Entity::PendingListener(listen) => format!("{listen:?}"),
+            Entity::Done(_) => "Done".to_string(),
+            Entity::Rejected(reject) => format!("Rejected({reject:?})"),
+        }
+    }
+
     fn handle_packet(
         &mut self,
         packet: Packet,
@@ -155,15 +181,31 @@ pub fn establish(
     caller: Connect,
     listener: Listen,
     start: Instant,
+    connect_timeout: Duration,
 ) -> Result<EstablishedPair, ConnectionReject> {
     let mut caller = Entity::PendingCaller(caller, start);
     let mut listener = Entity::PendingListener(listener);
     let mut now = start;
 
     loop {
+        // a bare timeout says nothing about *why*: report what each side was
+        // waiting for and what is still in flight, so a stalled handshake is
+        // diagnosable from the failure alone
+        // the io layer abandons an attempt that has not connected in time; the
+        // application (here, `do_full_lifecycle`) then reconnects from scratch
+        if now - start > connect_timeout && !matches!(caller, Entity::Done(_)) {
+            return Err(ConnectionReject::Rejecting(
+                CoreRejectReason::Timeout.into(),
+            ));
+        }
+
         assert!(
             now - start < TIME_LIMIT,
-            "handshake did not complete within {TIME_LIMIT:?}"
+            "handshake did not complete within {TIME_LIMIT:?}\n  caller:   {}\n  listener: {}\n  in flight to caller: {}\n  in flight to listener: {}",
+            caller.describe(),
+            listener.describe(),
+            network.sender.pending_count(),
+            network.receiver.pending_count(),
         );
 
         let caller_time = loop {
