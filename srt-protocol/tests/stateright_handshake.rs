@@ -967,6 +967,31 @@ fn rendezvous_plaintext_connects_and_agrees() {
     assert_clean(&result);
 }
 
+/// PBKEYLEN negotiation in rendezvous, where it is genuinely
+/// interleaving-dependent: the initiator/responder roles are decided by the
+/// cookie comparison, and only the initiator adopts the peer's advertised key
+/// length (the responder takes whatever the key material carries). So *which*
+/// side's PBKEYLEN wins depends on which side becomes initiator — a unit test
+/// can only pin one of those assignments, the checker covers both. Side A is
+/// explicitly AES-256 and side B is at the default, and the property is that
+/// every interleaving resolves to A's 256 bits, not merely that the two sides
+/// agree (agreeing on the *default* would mean the explicit setting lost).
+///
+/// Heavy, but only in a debug build: ~200s unoptimised against **5.82s with
+/// `--release`** (319,203 states, 142,161 unique, depth 20). Every rendezvous
+/// transition that keys runs the real PBKDF2, which is what debug costs so
+/// dearly. It is `#[ignore]`d because the default test lane is unoptimised;
+/// the stateright-heavy lane runs `--release`, where it is cheap.
+#[test]
+#[ignore = "heavy in debug (~200s; ~6s under --release); run by the stateright-heavy CI lane"]
+fn rendezvous_mixed_key_size_resolves_to_the_explicit_setting() {
+    let result = run(
+        fast_liveness(Mode::Rendezvous, CryptoCfg::MixedKeySize, 450, 0),
+        "rendezvous mixed PBKEYLEN, 0 drops, 450ms, liveness",
+    );
+    assert_clean(&result);
+}
+
 /// Finding F-H1, FIXED: the listener used to send its `BadSecret` rejection
 /// exactly once and reset to `InductionWait`; if that single packet was lost,
 /// the caller's conclusion retransmissions were answered with silence
