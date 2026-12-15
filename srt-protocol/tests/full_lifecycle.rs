@@ -123,6 +123,10 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
     // buffer) let the sender's too-late drop shed most of the stream; the
     // default now matches libsrt's 8192 packets in both directions
     do_full_lifecycle(17047719931364210313, 2000, Crypto::Gcm, Net::DupCorrupt);
+    // a NAK for already-acknowledged data was answered with a DropRequest,
+    // telling the receiver to abandon packets that had arrived; the stream
+    // stagnated for 1434 consecutive sends
+    do_full_lifecycle(854232238536033180, 2000, Crypto::Gcm, Net::DupCorrupt);
 }
 
 /// Seeds the soak campaign found that still fail: pinned so they stay
@@ -130,20 +134,8 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
 /// block unrelated work. Run with `--ignored`; see `full_lifecycle_soak` for
 /// how they were found.
 ///
-/// - `854232238536033180` — COMP-5 mass stagnation (1434 consecutive sends
-///   never delivered). Its sibling `17047719931364210313` had the same
-///   signature and was fixed by the send-buffer default (see below), so this
-///   one has a second cause. What is known: the connection stays open for the
-///   whole send phase (app_sends = 2000); it is not key divergence (only 14
-///   decrypt errors) nor an early close; the receive buffer drains normally,
-///   with each front message complete and releasable. The sender itself
-///   abandons 1558 of 2000 packets to its own too-late drop while emitting
-///   3753 retransmissions, so the loss is sender-side shedding, not a wedged
-///   receive path — whether that is legal under this fault model (2%
-///   corruption and 2% duplication applied to retransmissions too) or a
-///   defect in the drop window is the open question. Three hypotheses have
-///   been ruled out by measurement: early termination, key divergence, and a
-///   poisoned TSBPD clock anchor (it anchors identically to a healthy seed).
+/// Both COMP-5 stagnation seeds are fixed and now gate above: one by the
+/// send-buffer default, one by the stale-NAK classification.
 /// - `12415707323260571063` — a LAT-1 storm: every one of ~1995 deliveries
 ///   reported "before the latency floor 7.614169278s" while delivery runs
 ///   1.015s after send. A 7.6s floor is impossible for this configuration,
@@ -158,7 +150,6 @@ fn full_lifecycle_gcm_duplication_and_corruption() {
 #[test]
 #[ignore = "known open findings from the soak campaign; see the doc comment"]
 fn full_lifecycle_known_open_findings() {
-    do_full_lifecycle(854232238536033180, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(12415707323260571063, 2000, Crypto::Gcm, Net::DupCorrupt);
     do_full_lifecycle(6429571807466601022, 2000, Crypto::Gcm, Net::DupCorrupt);
 }
@@ -464,6 +455,9 @@ fn do_full_lifecycle(seed: u64, packets: usize, crypto: Crypto, net: Net) -> Rep
             total_recvd += 1;
         },
     );
+    if std::env::var("SOAK_DUMP").is_ok() {
+        eprintln!("SOFT: {:#?}", report.soft);
+    }
     report.assert_ok();
 
     // Control packets are unauthenticated, so under the corruption fault model

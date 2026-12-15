@@ -6,6 +6,17 @@ released together.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A NAK for already-acknowledged data was answered with a DropRequest**,
+  telling the receiver to abandon packets that had arrived. Sequences behind
+  the send buffer's front were all treated as "stale", conflating data that was
+  acknowledged with data that left the buffer unacknowledged; with TLPKTDROP
+  negotiated, the former was announced as dropped. libsrt cannot do this — its
+  loss list is bounded below by the last ACK and drop requests come only from
+  its too-late machinery. In simulation this stalled a stream for 1434
+  consecutive sends.
+
 ### Changed
 
 - **The default send buffer is no longer 264x smaller than the receive buffer.**
