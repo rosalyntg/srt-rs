@@ -4,7 +4,7 @@ All notable changes to this project are documented here. Versions apply to the
 whole workspace: `srt-protocol`, `srt-tokio`, `srt-c`, and `srt-transmit` are
 released together.
 
-## [Unreleased]
+## [0.5.1]
 
 ### Security
 
@@ -20,6 +20,19 @@ released together.
   Rendezvous is exempt, as it is in the reference, since both sides choose.
 
 ### Fixed
+
+- **A missing packet at the receive buffer front scheduled no wakeup**, so the
+  too-late drop that would clear it was never called. A lost slot carries no
+  timestamp, so it has no release time of its own and the scheduler was given
+  nothing to wake for. Arriving packets mask this, because each one drives a
+  release attempt and the gap clears on one of them; the stall only becomes
+  permanent once the stream goes quiet, and then every packet behind the gap is
+  stranded for good. Nothing retransmits a packet the sender abandoned to its
+  own too-late drop, and the draft sends no DropRequest for one — "the receiver
+  is expected to drop it anyway" (draft §3.2.9) — so the receiver is the only
+  party that can resolve it. The deadline is now the play time of the earliest
+  later present packet plus the tolerance window, matching the drop path's own
+  threshold.
 
 - **A NAK for already-acknowledged data was answered with a DropRequest**,
   telling the receiver to abandon packets that had arrived. Sequences behind
