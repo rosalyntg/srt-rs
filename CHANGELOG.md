@@ -8,6 +8,15 @@ released together.
 
 ### Security
 
+- **Dependencies updated for seven advisories**, one of them high severity:
+  `mio` (CVE-2024-27308), `bytes` (CVE-2026-25541), `h2`
+  (GHSA-q6cp-qfwq-4gcv), `idna` (CVE-2024-12224), `tokio`
+  (GHSA-rr8g-9fpq-6wmg), `tracing-subscriber` (CVE-2025-58160), and `rand`
+  (GHSA-cq8v-f236-94qc). All were reachable only through the lockfile, so the
+  published crates' version requirements already admitted the patched
+  releases; a consumer resolving its own tree was never pinned to a vulnerable
+  version by srt-rs.
+
 - **The caller now verifies the initial sequence number the responder echoes.**
   SRT's handshake carries no integrity check, so a conclusion response
   corrupted or spoofed in flight could change the agreed initial sequence

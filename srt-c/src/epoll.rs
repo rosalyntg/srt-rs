@@ -143,10 +143,20 @@ impl SrtEpoll {
 
     pub fn add_sys(&mut self, s: SYSSOCKET, flags: EpollFlags) {
         TOKIO_RUNTIME.block_on(async {
-            self.socks.push(SrtEpollEntry::Sys(
-                AsyncFd::with_interest(s, flags.to_interest()).unwrap(),
-                flags,
-            ));
+            // SAFETY: `s` is a descriptor the C caller owns and passed to
+            // `srt_epoll_add_ssock`; it must stay open, and keep referring to
+            // the same file, until the matching `srt_epoll_remove_ssock`.
+            //
+            // That contract cannot be checked here, which is why tokio
+            // deprecated the safe `AsyncFd::with_interest` wrapper around this
+            // call as unsound (tokio#8587). The unsoundness is inherent to the
+            // C API's shape rather than to the call: libsrt's `epoll` borrows a
+            // system socket it does not own, so there is no owning descriptor
+            // type to hand over. Stating the contract is the most this layer
+            // can do; closing `s` while it is registered is use-after-free.
+            let fd = unsafe { AsyncFd::register_with_interest(s, flags.to_interest()) };
+            self.socks
+                .push(SrtEpollEntry::Sys(fd.expect("epoll registration"), flags));
         });
     }
 
