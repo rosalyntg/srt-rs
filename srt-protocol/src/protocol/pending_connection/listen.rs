@@ -259,6 +259,17 @@ impl Listen {
                 .clone();
 
                 if self.enable_access_control {
+                    let usable = matches!(
+                        (&incoming.ext_hs, &incoming.ext_km),
+                        (
+                            Some(SrtControlPacket::HandshakeRequest(_)),
+                            None | Some(SrtControlPacket::KeyRefreshRequest(_))
+                        )
+                    );
+                    if !usable {
+                        let r = ConnectionReject::Rejecting(CoreRejectReason::Rogue.into());
+                        return self.make_rejection(&shake, from, timestamp, r);
+                    }
                     self.request_access(from, local_socket_id, timestamp, state, shake, incoming)
                 } else {
                     let key_settings = self.settings().key_settings.clone();

@@ -472,4 +472,53 @@ mod test {
             Action::RequestAccess(_, request) if request.remote_socket_id == SocketId(16)
         );
     }
+
+    #[test]
+    fn conclusion_without_usable_extension_is_rejected() {
+        let now = Instant::now();
+        let mut listener = test_listener(now);
+        let HandshakeVsInfo::V5(valid) = test_conclusion().info else {
+            unreachable!()
+        };
+        let without_hsreq = HsV5Info::default();
+        let without_kmreq = HsV5Info {
+            ext_km: valid.ext_hs.clone(),
+            ..valid
+        };
+
+        for info in [without_hsreq, without_kmreq] {
+            listener.handle_input(now, receive(test_induction()));
+            let action = listener.handle_input(
+                now,
+                receive(HandshakeControlInfo {
+                    info: HandshakeVsInfo::V5(info),
+                    ..test_conclusion()
+                }),
+            );
+            assert_matches!(
+                action,
+                Action::RejectConnection(
+                    _,
+                    Some((
+                        Packet::Control(ControlPacket {
+                            control_type: ControlTypes::Handshake(HandshakeControlInfo {
+                                shake_type: ShakeType::Rejection(RejectReason::Core(
+                                    CoreRejectReason::Rogue
+                                )),
+                                ..
+                            }),
+                            ..
+                        }),
+                        _
+                    ))
+                )
+            );
+
+            listener.handle_input(
+                now,
+                Input::Success(ResultOf::RejectConnection(session_id())),
+            );
+            assert_eq!(listener.sessions.len(), 0);
+        }
+    }
 }

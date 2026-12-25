@@ -21,6 +21,11 @@ released together.
   That response carries the first caller's socket id, so they ignored it and
   timed out. An induction with a different socket id now starts a new handshake.
 
+- **`ConnectionRequest::accept` no longer waits forever for a caller that sent
+  no usable SRT extension.** The listener ignored the application's answer, and
+  the address stayed blocked. The listener now rejects such a caller with
+  `SRT_REJ_ROGUE` before it asks the application.
+
 ## [0.5.1]
 
 ### Security
