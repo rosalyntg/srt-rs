@@ -26,6 +26,12 @@ released together.
   the address stayed blocked. The listener now rejects such a caller with
   `SRT_REJ_ROGUE` before it asks the application.
 
+- **A listener now removes closed connections on its timer.** It kept a closed
+  connection until another packet arrived from its address, which may never
+  happen. A long-running listener therefore grew with every connection it had
+  served. `ListenerStatistics::cx_dropped` now counts every closed connection
+  when the listener removes it.
+
 ## [0.5.1]
 
 ### Security

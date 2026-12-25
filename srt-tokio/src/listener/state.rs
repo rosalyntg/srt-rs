@@ -98,7 +98,10 @@ impl SrtListenerState {
                 WaitForInput => select! {
                     packet = self.socket.receive().fuse() => Input::Packet(packet),
                     response = self.response_receiver.next() => Input::AccessResponse(response),
-                    _ = timer_interval.tick().fuse() => Input::Timer,
+                    _ = timer_interval.tick().fuse() => {
+                        self.forget_closed_connections();
+                        Input::Timer
+                    }
                     _ = &mut self.close_recvr => break,
                 },
                 Close => break,
@@ -161,6 +164,18 @@ impl SrtListenerState {
             Some(connection) => connection.send(packet).await,
             None => Ok(()),
         }
+    }
+
+    fn forget_closed_connections(&mut self) {
+        let listener = &mut self.listener;
+        self.open_connections.retain(|session_id, connection| {
+            let closed = connection.is_closed();
+            if closed {
+                let dropped = ResultOf::DropConnection(*session_id);
+                listener.handle_input(Instant::now(), Input::Success(dropped));
+            }
+            !closed
+        });
     }
 
     async fn drop_connection(&mut self, session_id: SessionId) -> Result<(), ()> {

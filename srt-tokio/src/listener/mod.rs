@@ -290,6 +290,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_connection_is_dropped() {
+        let (mut server, mut incoming) =
+            SrtListener::builder().bind("127.0.0.1:4003").await.unwrap();
+        let mut statistics = server.statistics().clone();
+
+        let caller = SrtSocket::builder().call("127.0.0.1:4003", None);
+        let accept = async {
+            let request = incoming.incoming().next().await.unwrap();
+            request.accept(None).await
+        };
+        let (caller, accepted) = futures::join!(caller, accept);
+        let (mut caller, mut accepted) = (caller.unwrap(), accepted.unwrap());
+
+        futures::try_join!(caller.close(), accepted.close()).unwrap();
+
+        let dropped = async { while statistics.next().await.unwrap().cx_dropped == 0 {} };
+        tokio::time::timeout(Duration::from_secs(10), dropped)
+            .await
+            .expect("the listener kept the closed connection");
+    }
+
+    #[tokio::test]
     async fn multiplex_timeout() {
         use bytes::Bytes;
         use futures::{stream, SinkExt, StreamExt};

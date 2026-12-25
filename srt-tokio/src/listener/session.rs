@@ -127,6 +127,10 @@ impl OpenConnection {
         }
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.packet_sender.is_closed()
+    }
+
     pub async fn close(&mut self) -> Result<(), ()> {
         self.packet_sender.close().await.ok().ok_or(())
     }
