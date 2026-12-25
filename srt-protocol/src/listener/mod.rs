@@ -2,7 +2,13 @@ mod input;
 mod session;
 mod statistics;
 
-use std::{collections::HashMap, fmt::Debug, net::SocketAddr, time::Duration, time::Instant};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    fmt::Debug,
+    net::SocketAddr,
+    time::Duration,
+    time::Instant,
+};
 
 use crate::{packet::*, protocol::time::Timer, settings::ConnInitSettings};
 
@@ -10,6 +16,11 @@ use session::*;
 
 pub use input::*;
 pub use statistics::*;
+
+/// How long a caller may take to conclude its handshake. A caller gives up
+/// after 3 seconds by default, here and in libsrt, but may set a longer connect
+/// timeout (SRTO_CONNTIMEO).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct ListenerSettings {}
@@ -70,11 +81,14 @@ impl MultiplexListener {
         self.stats.rx_packets += 1;
         //self.stats.rx_bytes += packet
         let session_id = SessionId(packet.1);
-        let settings = &self.settings;
-        self.sessions
-            .entry(session_id)
-            .or_insert_with(|| SessionState::new_pending(settings.clone()))
-            .handle_packet(now, session_id, packet)
+        let session = match self.sessions.entry(session_id) {
+            Entry::Occupied(session) => session.into_mut(),
+            Entry::Vacant(session) if is_induction(&packet.0) => {
+                session.insert(SessionState::new_pending(self.settings.clone()))
+            }
+            Entry::Vacant(_) => return Action::WaitForInput,
+        };
+        session.handle_packet(now, session_id, packet)
     }
 
     fn handle_packet_receive_error(
@@ -107,6 +121,8 @@ impl MultiplexListener {
 
     fn handle_timer(&mut self, now: Instant) -> Action<'_> {
         if self.stats_timer.check_expired(now).is_some() {
+            self.sessions
+                .retain(|_, session| !session.is_expired(now, HANDSHAKE_TIMEOUT));
             Action::UpdateStatistics(&self.stats)
         } else {
             // TODO: create an action that returns an action with an Iterator that ticks time forward
@@ -167,6 +183,19 @@ impl MultiplexListener {
             debug
         );
     }
+}
+
+fn is_induction(packet: &Packet) -> bool {
+    matches!(
+        packet,
+        Packet::Control(ControlPacket {
+            control_type: ControlTypes::Handshake(HandshakeControlInfo {
+                shake_type: ShakeType::Induction,
+                ..
+            }),
+            ..
+        })
+    )
 }
 
 #[cfg(test)]
@@ -329,5 +358,118 @@ mod test {
             Input::Success(ResultOf::RejectConnection(session_id())),
         );
         assert_eq!(action, Action::WaitForInput);
+    }
+
+    fn test_listener(now: Instant) -> MultiplexListener {
+        let settings = ConnInitSettings {
+            cookie_secret: CookieSecret::from([7; 16]),
+            clock_anchor: (now, 1234 * 60),
+            ..Default::default()
+        };
+        MultiplexListener::new(now, "127.0.0.1:2000".parse().unwrap(), settings)
+    }
+
+    fn receive(info: HandshakeControlInfo) -> Input {
+        Input::Packet(Ok((build_hs_pack(info), conn_addr())))
+    }
+
+    #[test]
+    fn only_an_induction_creates_a_session() {
+        let now = Instant::now();
+        let mut listener = test_listener(now);
+
+        let data = Packet::Data(DataPacket {
+            seq_number: random(),
+            message_loc: PacketLocation::ONLY,
+            in_order_delivery: false,
+            encryption: DataEncryption::None,
+            retransmitted: false,
+            message_number: random(),
+            timestamp: TimeStamp::from_micros(0),
+            dest_sockid: dest_sock_id(),
+            payload: b"asdf"[..].into(),
+        });
+        let keep_alive = Packet::Control(ControlPacket {
+            timestamp: TimeStamp::from_micros(0),
+            dest_sockid: dest_sock_id(),
+            control_type: ControlTypes::KeepAlive,
+        });
+        for packet in [data, keep_alive, build_hs_pack(test_conclusion())] {
+            let action = listener.handle_input(now, Input::Packet(Ok((packet, conn_addr()))));
+            assert_eq!(action, Action::WaitForInput);
+            assert_eq!(listener.sessions.len(), 0);
+        }
+
+        let action = listener.handle_input(now, receive(test_induction()));
+        assert_matches!(action, Action::SendPacket(_));
+        assert_eq!(listener.sessions.len(), 1);
+    }
+
+    #[test]
+    fn induction_without_conclusion_expires() {
+        let start = Instant::now();
+        let mut listener = test_listener(start);
+
+        let action = listener.handle_input(start, receive(test_induction()));
+        assert_matches!(action, Action::SendPacket(_));
+
+        listener.handle_input(start + Duration::from_secs(9), Input::Timer);
+        assert_eq!(listener.sessions.len(), 1);
+
+        listener.handle_input(start + Duration::from_secs(11), Input::Timer);
+        assert_eq!(listener.sessions.len(), 0);
+
+        let now = start + Duration::from_secs(12);
+        let action = listener.handle_input(now, receive(test_induction()));
+        assert_matches!(action, Action::SendPacket(_));
+        let action = listener.handle_input(now, receive(test_conclusion()));
+        assert_matches!(action, Action::RequestAccess(_, _));
+
+        let now = now + Duration::from_secs(60);
+        listener.handle_input(now, Input::Timer);
+        let action = listener.handle_input(
+            now,
+            Input::AccessResponse(Some((session_id(), AccessControlResponse::Accepted(None)))),
+        );
+        assert_matches!(action, Action::OpenConnection(_, _));
+        listener.handle_input(now + Duration::from_secs(60), Input::Timer);
+        assert_eq!(listener.sessions.len(), 1);
+    }
+
+    #[test]
+    fn new_caller_replaces_a_pending_handshake() {
+        let now = Instant::now();
+        let mut listener = test_listener(now);
+        let first = test_induction();
+        let second = HandshakeControlInfo {
+            socket_id: SocketId(16),
+            ..test_induction()
+        };
+
+        let Action::SendPacket(first_response) = listener.handle_input(now, receive(first.clone()))
+        else {
+            panic!("expected an induction response");
+        };
+
+        let action = listener.handle_input(now, receive(first));
+        assert_eq!(action, Action::SendPacket(first_response));
+
+        let action = listener.handle_input(now, receive(second));
+        assert_matches!(
+            action,
+            Action::SendPacket((response, _)) if response.dest_sockid() == SocketId(16)
+        );
+
+        let action = listener.handle_input(
+            now,
+            receive(HandshakeControlInfo {
+                socket_id: SocketId(16),
+                ..test_conclusion()
+            }),
+        );
+        assert_matches!(
+            action,
+            Action::RequestAccess(_, request) if request.remote_socket_id == SocketId(16)
+        );
     }
 }

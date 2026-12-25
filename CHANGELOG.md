@@ -4,6 +4,23 @@ All notable changes to this project are documented here. Versions apply to the
 whole workspace: `srt-protocol`, `srt-tokio`, `srt-c`, and `srt-transmit` are
 released together.
 
+## [Unreleased]
+
+### Security
+
+- **A listener no longer keeps state for every address it receives from.** Every
+  packet that parsed added a session, and nothing removed the session of a
+  handshake that stopped halfway. A listener's memory grew with the number of
+  addresses that had sent it a packet. Only an induction adds a session now. The
+  listener removes a session whose conclusion does not arrive within 10 seconds.
+
+### Fixed
+
+- **An unfinished handshake no longer blocks later callers from its address.**
+  The listener answered their induction with the response to the first caller.
+  That response carries the first caller's socket id, so they ignored it and
+  timed out. An induction with a different socket id now starts a new handshake.
+
 ## [0.5.1]
 
 ### Security

@@ -63,6 +63,13 @@ impl Listen {
         &self.init_settings
     }
 
+    pub(crate) fn awaiting_conclusion_since(&self) -> Option<Instant> {
+        match &self.state {
+            ConclusionWait(state) => Some(state.induction_time),
+            InductionWait | AccessControlRequested(..) => None,
+        }
+    }
+
     pub fn handle_packet(&mut self, now: Instant, packet: ReceivePacketResult) -> ConnectionResult {
         use ReceivePacketError::*;
         match packet {
@@ -230,6 +237,12 @@ impl Listen {
         const VERSION_5: u32 = 5;
 
         match (shake.shake_type, shake.info.version(), shake.syn_cookie) {
+            (ShakeType::Induction, _, _)
+                if from == state.from
+                    && shake.socket_id != state.induction_response.dest_sockid() =>
+            {
+                self.wait_for_induction(from, timestamp, shake, now)
+            }
             (ShakeType::Induction, _, _) => SendPacket((state.induction_response, from)),
             // first induction received, wait for response (with cookie)
             (ShakeType::Conclusion, VERSION_5, syn_cookie) if syn_cookie == state.cookie => {
@@ -546,6 +559,21 @@ mod test {
             ))),
             NotHandled(ConnectError::ConclusionExpected(nc)) if nc == shake
         )
+    }
+
+    #[test]
+    fn induction_from_another_address_keeps_the_handshake() {
+        let mut l = test_listen();
+        let now = Instant::now();
+
+        let resp = l.handle_packet(now, Ok((build_hs_pack(test_induction()), conn_addr())));
+        assert_matches!(resp, SendPacket(_));
+
+        let other = SocketAddr::new(conn_addr().ip(), 9999);
+        l.handle_packet(now, Ok((build_hs_pack(test_induction()), other)));
+
+        let resp = l.handle_packet(now, Ok((build_hs_pack(test_conclusion()), conn_addr())));
+        assert_matches!(resp, Connected(_, _));
     }
 
     #[test]
