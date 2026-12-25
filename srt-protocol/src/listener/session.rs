@@ -23,6 +23,15 @@ impl SessionState {
         SessionState::Pending(Listen::new(settings, true))
     }
 
+    pub fn is_expired(&self, now: Instant, timeout: Duration) -> bool {
+        match self {
+            SessionState::Pending(listen) => listen
+                .awaiting_conclusion_since()
+                .is_some_and(|since| now.saturating_duration_since(since) >= timeout),
+            _ => false,
+        }
+    }
+
     pub fn handle_packet(
         &mut self,
         now: Instant,
